@@ -46,12 +46,16 @@ test('Changesets keeps examples private and versions the library with explicit r
       run('git',['init','--quiet']);
       run('git',['add','.']);
       run('git',['-c','user.name=Release test','-c','user.email=release@example.invalid','commit','--quiet','-m','Fixture']);
-      const changeset=join(root,'node_modules/.bin/changeset');
-      const unchanged=spawnSync(changeset,['version'],{cwd:directory,encoding:'utf8'});
+      // Invoke the CLI entry through Node so the test works on Windows where
+      // node_modules/.bin/changeset is an extensionless POSIX shim.
+      const changesetCli=join(root,'node_modules/@changesets/cli/bin.js');
+      const runChangeset=args=>spawnSync(process.execPath,[changesetCli,...args],{cwd:directory,encoding:'utf8'});
+      const unchanged=runChangeset(['version']);
       assert.match(unchanged.stdout,/No unreleased changesets found/);
       assert.equal(JSON.parse(await readFile(path,'utf8')).version,'1.0.0','No changeset means no release');
       await writeFile(join(directory,'.changeset/release-test.md'),`---\n"crt-shader": ${bump}\n---\n\nVerify the release pipeline.\n`);
-      run(changeset,['version']);
+      const versioned=runChangeset(['version']);
+      assert.equal(versioned.status,0,versioned.stderr||versioned.stdout);
       assert.equal(JSON.parse(await readFile(path,'utf8')).version,version);
       assert.match(await readFile(join(directory,'packages/crt-shader/CHANGELOG.md'),'utf8'),/Verify the release pipeline/);
       for(const file of ['examples/package.json']){

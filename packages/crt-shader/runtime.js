@@ -9,10 +9,16 @@ export function createRuntime({frameBudget=8,imageBytes=16*1024**2,...rendererOp
   const images=new ByteCache(imageBytes),loading=new Map(),jobs=new Map();
   let renderer=null,frame=0,disposed=false;
   const settle=(job,error)=>{
+    // A job can be reached by its abort listener, supersession and disposal;
+    // settle exactly once so the promise and queue never disagree.
+    if(job.settled)return;job.settled=true;
     job.signal?.removeEventListener('abort',job.abort);
     if(jobs.get(job.output)===job)jobs.delete(job.output);
     error?job.reject(error):job.resolve({width:job.width,height:job.height});
   };
+  // Latest request for an output canvas wins: every still-queued older job for
+  // that canvas is terminated with AbortError and can never reach the GPU.
+  const supersede=output=>{const previous=jobs.get(output);if(previous)settle(previous,cancelled());};
   function flush(){
     frame=0;const start=performance.now();
     for(const job of jobs.values()){
@@ -30,9 +36,11 @@ export function createRuntime({frameBudget=8,imageBytes=16*1024**2,...rendererOp
     render({source,output,preset='reference',settings={},width=output.width,height=output.height,view=null,sourceVersion=0,signal}={}){
       if(disposed)return Promise.reject(new Error('CRT runtime has been disposed.'));
       if(typeof document==='undefined')return Promise.reject(new Error('CRT rendering requires a browser.'));
-      if(signal?.aborted)return Promise.reject(cancelled());
+      // Even an already-aborted replacement supersedes the previous queued job
+      // for this canvas: the canvas belongs to the newest request chain.
+      if(signal?.aborted){supersede(output);return Promise.reject(cancelled());}
       let state;try{state=resolveSettings(preset,settings);}catch(error){return Promise.reject(error);}
-      const previous=jobs.get(output);if(previous)settle(previous,cancelled());
+      supersede(output);
       return new Promise((resolve,reject)=>{
         const job={source,output,state,width,height,view:view?{origin:[...view.origin],size:[...view.size]}:null,sourceVersion,signal,resolve,reject};
         job.abort=()=>settle(job,cancelled());signal?.addEventListener('abort',job.abort,{once:true});jobs.set(output,job);
