@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RuneFlora Editor</title>
+<meta name="description" content="Procedural vegetation and Rune Block material editor (Rust + WebAssembly), drivable by AI via MCP.">
+<link rel="stylesheet" href="css/editor.css">
+</head>
+<body>
+<div id="app">
+  <nav id="menubar"></nav>
+  <header id="toolbar"></header>
+  <main id="dock">
+    <section class="panel" id="p-hierarchy"></section>
+    <div class="split v" data-split="left"></div>
+    <section class="panel" id="p-view"></section>
+    <div class="split v" data-split="right"></div>
+    <section class="panel" id="p-inspector"></section>
+    <div class="split h" data-split="bottom"></div>
+    <section class="panel" id="p-bottom"></section>
+  </main>
+  <footer id="statusbar"><span id="status-msg">Loading WebAssembly…</span><span id="status-right"></span></footer>
+</div>
+<div id="modal-root"></div>
+<div id="menu-root"></div>
+<div id="boot">
+  <div class="boot-card">
+    <div class="boot-logo">ᚱ</div>
+    <div class="boot-title">RuneFlora</div>
+    <div class="boot-sub" id="boot-sub">Loading Rust/WASM core…</div>
+  </div>
+</div>
+<script type="module" src="js/main.js"></script>
+</body>
+</html>

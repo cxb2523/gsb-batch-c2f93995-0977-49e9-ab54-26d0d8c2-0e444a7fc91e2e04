@@ -1,0 +1,28 @@
+[package]
+name = "runeflora"
+version = "0.1.0"
+edition = "2021"
+description = "Procedural vegetation + Rune Block materials, compiled to WASM, with an in-browser MCP server"
+license = "MIT"
+repository = "https://github.com/SamG-Coder/runeflora"
+homepage = "https://samg-coder.github.io/runeflora/"
+readme = "README.md"
+keywords = ["procedural", "vegetation", "wasm", "mcp", "gltf"]
+categories = ["graphics", "game-development", "wasm"]
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+wasm-bindgen = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+miniz_oxide = "0.8"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+
+[package.metadata.wasm-pack.profile.release]
+wasm-opt = false
