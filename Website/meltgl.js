@@ -2614,17 +2614,27 @@ var MeltSimulation = class {
     while (first.keyframes.size >= this.options.maxKeyframes) this.thinKeyframes();
     if (this.steps % this.keyframeSpacing !== 0) return;
     for (const entry of this.layers) {
-      const target = new MultiRenderTarget(this.gl, this.simWidth, this.simHeight, [this.fieldA, this.fieldB]);
-      this.blitter.copyPair(entry.a.read.texture(0), entry.b.read.texture(0), target);
-      entry.keyframes.set(this.steps, target);
+      const state = new MultiRenderTarget(this.gl, this.simWidth, this.simHeight, [this.fieldA, this.fieldB]);
+      this.blitter.copyPair(entry.a.read.texture(0), entry.b.read.texture(0), state);
+      const volume = new MultiRenderTarget(this.gl, 1, 1, [this.scalar]);
+      this.blitter.copy(entry.volume.texture(0), volume);
+      const volumeReference = new MultiRenderTarget(this.gl, 1, 1, [this.scalar]);
+      this.blitter.copy(entry.volumeReference.texture(0), volumeReference);
+      entry.keyframes.set(this.steps, { state, volume, volumeReference });
     }
   }
   thinKeyframes() {
     const spacing = this.keyframeSpacing * 2;
+    const first = this.layers[0];
+    if (!first) return;
+    const surviving = /* @__PURE__ */ new Set();
+    for (const step of first.keyframes.keys()) {
+      if (step % spacing === 0) surviving.add(step);
+    }
     for (const entry of this.layers) {
       for (const [step, keyframe] of entry.keyframes) {
-        if (step % spacing === 0) continue;
-        keyframe.dispose();
+        if (surviving.has(step)) continue;
+        this.disposeKeyframe(keyframe);
         entry.keyframes.delete(step);
       }
     }
@@ -2632,7 +2642,7 @@ var MeltSimulation = class {
   }
   restore(target) {
     const first = this.layers[0];
-    if (!first) return false;
+    if (!first || first.keyframes.size === 0) return false;
     let best = -1;
     for (const step of first.keyframes.keys()) {
       if (step <= target && step > best) best = step;
@@ -2644,18 +2654,30 @@ var MeltSimulation = class {
     for (const entry of this.layers) {
       const keyframe = entry.keyframes.get(best);
       if (!keyframe) return false;
-      this.blitter.copy(keyframe.texture(0), entry.a.write);
+      this.blitter.copy(keyframe.state.texture(0), entry.a.write);
       entry.a.swap();
-      this.blitter.copy(keyframe.texture(1), entry.b.write);
+      this.blitter.copy(keyframe.state.texture(1), entry.b.write);
       entry.b.swap();
-      const base = entry.levels[0];
-      if (base) this.clearTarget(base.pressure.read);
+      this.blitter.copy(keyframe.volume.texture(0), entry.volume);
+      this.blitter.copy(keyframe.volumeReference.texture(0), entry.volumeReference);
+      this.resetPressure(entry);
     }
     this.steps = best;
     return true;
   }
+  resetPressure(entry) {
+    for (const level of entry.levels) {
+      this.clearTarget(level.pressure.read);
+      this.clearTarget(level.pressure.write);
+    }
+  }
+  disposeKeyframe(keyframe) {
+    keyframe.state.dispose();
+    keyframe.volume.dispose();
+    keyframe.volumeReference.dispose();
+  }
   clearKeyframes(entry) {
-    for (const keyframe of entry.keyframes.values()) keyframe.dispose();
+    for (const keyframe of entry.keyframes.values()) this.disposeKeyframe(keyframe);
     entry.keyframes.clear();
   }
 };

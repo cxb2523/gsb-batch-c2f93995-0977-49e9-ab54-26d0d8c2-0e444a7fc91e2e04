@@ -46,6 +46,24 @@ interface Level {
   readonly residual: MultiRenderTarget
 }
 
+/**
+ * A complete per-layer solver state captured at one keyframe step.
+ *
+ * `state` packs the two full-resolution field textures the solver evolves:
+ *   - attachment 0 (`fieldA`, RGBA16F): xy velocity, z the liquid level-set
+ *     (the surface/contour phi) and w the temperature field;
+ *   - attachment 1 (`fieldB`, RG16F): the advected reference coordinates used
+ *     for refraction sampling.
+ * `volume` / `volumeReference` are the 1x1 liquid-volume scalars consumed by
+ * the volume-guarded reinitialisation, so restoring them keeps the contour
+ * evolution on the same trajectory as the forward run.
+ */
+interface LayerKeyframe {
+  readonly state: MultiRenderTarget
+  readonly volume: MultiRenderTarget
+  readonly volumeReference: MultiRenderTarget
+}
+
 interface LayerFields {
   layer: Layer
   readonly a: MultiPingPong
@@ -55,7 +73,7 @@ interface LayerFields {
   readonly volume: MultiRenderTarget
   readonly volumeReference: MultiRenderTarget
   levels: Level[]
-  readonly keyframes: Map<number, MultiRenderTarget>
+  readonly keyframes: Map<number, LayerKeyframe>
 }
 
 export class MeltSimulation implements Disposable {
@@ -180,6 +198,9 @@ export class MeltSimulation implements Disposable {
       next.stepDuration !== previous.stepDuration
     this.options = next
     if (structural) {
+      // Layer count / grid scale / snapshot cadence / step length change the
+      // solver layout or the time axis: rebuild every layer and restart from
+      // the initial state (which also disposes all old keyframes).
       this.rebuildLayers()
       this.applyScale()
       this.reset()
@@ -188,6 +209,10 @@ export class MeltSimulation implements Disposable {
     this.layers.forEach((entry, index) => {
       const layer = next.layers[index]
       if (layer) entry.layer = layer
+      // Material swaps (or any other non-structural override) change the
+      // physics/parameters that produced the recorded keyframes. Drop every
+      // layer's snapshots so a backward seek can never restore state captured
+      // under a stale configuration; the seek path then resets and replays.
       this.clearKeyframes(entry)
     })
     this.keyframeSpacing = next.snapshotEvery
@@ -591,18 +616,35 @@ export class MeltSimulation implements Disposable {
     while (first.keyframes.size >= this.options.maxKeyframes) this.thinKeyframes()
     if (this.steps % this.keyframeSpacing !== 0) return
     for (const entry of this.layers) {
-      const target = new MultiRenderTarget(this.gl, this.simWidth, this.simHeight, [this.fieldA, this.fieldB])
-      this.blitter.copyPair(entry.a.read.texture(0), entry.b.read.texture(0), target)
-      entry.keyframes.set(this.steps, target)
+      const state = new MultiRenderTarget(this.gl, this.simWidth, this.simHeight, [this.fieldA, this.fieldB])
+      // fieldA packs velocity (xy), the liquid level-set/surface contour (z)
+      // and the temperature field (w); fieldB holds the reference coordinates.
+      this.blitter.copyPair(entry.a.read.texture(0), entry.b.read.texture(0), state)
+
+      const volume = new MultiRenderTarget(this.gl, 1, 1, [this.scalar])
+      this.blitter.copy(entry.volume.texture(0), volume)
+      const volumeReference = new MultiRenderTarget(this.gl, 1, 1, [this.scalar])
+      this.blitter.copy(entry.volumeReference.texture(0), volumeReference)
+
+      entry.keyframes.set(this.steps, { state, volume, volumeReference })
     }
   }
 
   private thinKeyframes(): void {
     const spacing = this.keyframeSpacing * 2
+    const first = this.layers[0]
+    if (!first) return
+    // The first layer's key set is the authority: thinning keeps exactly the
+    // keys that lie on the coarser spacing, and every other layer deletes the
+    // same steps so all per-layer key sets stay identical.
+    const surviving = new Set<number>()
+    for (const step of first.keyframes.keys()) {
+      if (step % spacing === 0) surviving.add(step)
+    }
     for (const entry of this.layers) {
       for (const [step, keyframe] of entry.keyframes) {
-        if (step % spacing === 0) continue
-        keyframe.dispose()
+        if (surviving.has(step)) continue
+        this.disposeKeyframe(keyframe)
         entry.keyframes.delete(step)
       }
     }
@@ -611,7 +653,7 @@ export class MeltSimulation implements Disposable {
 
   private restore(target: number): boolean {
     const first = this.layers[0]
-    if (!first) return false
+    if (!first || first.keyframes.size === 0) return false
     let best = -1
     for (const step of first.keyframes.keys()) {
       if (step <= target && step > best) best = step
@@ -623,19 +665,40 @@ export class MeltSimulation implements Disposable {
     for (const entry of this.layers) {
       const keyframe = entry.keyframes.get(best)
       if (!keyframe) return false
-      this.blitter.copy(keyframe.texture(0), entry.a.write)
+      // Restore the packed field A (velocity / contour phi / temperature T)
+      // and the reference-coordinate field B through the ping-pong write
+      // targets so the restored textures become the readable front buffers.
+      this.blitter.copy(keyframe.state.texture(0), entry.a.write)
       entry.a.swap()
-      this.blitter.copy(keyframe.texture(1), entry.b.write)
+      this.blitter.copy(keyframe.state.texture(1), entry.b.write)
       entry.b.swap()
-      const base = entry.levels[0]
-      if (base) this.clearTarget(base.pressure.read)
+      // Restore the liquid-volume integrals used by volume-guarded reinit.
+      this.blitter.copy(keyframe.volume.texture(0), entry.volume)
+      this.blitter.copy(keyframe.volumeReference.texture(0), entry.volumeReference)
+      // Pressure is a derived iterative scratch state: discard the stale
+      // future pressure (and both ping-pong sides at every multigrid level)
+      // so the replayed projection converges from a neutral zero guess.
+      this.resetPressure(entry)
     }
     this.steps = best
     return true
   }
 
+  private resetPressure(entry: LayerFields): void {
+    for (const level of entry.levels) {
+      this.clearTarget(level.pressure.read)
+      this.clearTarget(level.pressure.write)
+    }
+  }
+
+  private disposeKeyframe(keyframe: LayerKeyframe): void {
+    keyframe.state.dispose()
+    keyframe.volume.dispose()
+    keyframe.volumeReference.dispose()
+  }
+
   private clearKeyframes(entry: LayerFields): void {
-    for (const keyframe of entry.keyframes.values()) keyframe.dispose()
+    for (const keyframe of entry.keyframes.values()) this.disposeKeyframe(keyframe)
     entry.keyframes.clear()
   }
 }
