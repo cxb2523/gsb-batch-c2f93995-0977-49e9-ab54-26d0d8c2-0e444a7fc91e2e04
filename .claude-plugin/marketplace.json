@@ -1,0 +1,38 @@
+{
+  "name": "godomaster-skill",
+  "owner": {
+    "name": "yanha"
+  },
+  "metadata": {
+    "description": "GodoMaster — indie game lifecycle and Godot 4.3–4.6 intelligence: concept, design, prototyping, production, engineering, accessibility, QA, launch, live operations, localization, AI, asset pipeline, and compliance.",
+    "version": "2.6.0"
+  },
+  "plugins": [
+    {
+      "name": "godomaster",
+      "source": "./",
+      "description": "Indie game lifecycle and Godot 4.3–4.6 skill — concept, design, prototyping, production management, engineering, UX/accessibility, QA, release, launch, live operations, localization, AI behavior, asset pipeline, and compliance.",
+      "version": "2.6.0",
+      "author": {
+        "name": "yanha"
+      },
+      "keywords": [
+        "godot",
+        "gamedev",
+        "gdscript",
+        "2d",
+        "3d",
+        "indie",
+        "game-engine",
+        "physics",
+        "animation",
+        "shader",
+        "localization",
+        "ai",
+        "asset-pipeline"
+      ],
+      "category": "gamedev",
+      "strict": false
+    }
+  ]
+}
