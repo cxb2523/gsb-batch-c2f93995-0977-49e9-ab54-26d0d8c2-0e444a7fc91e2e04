@@ -257,6 +257,14 @@ export class RiveCanvasComponent implements AfterViewInit {
   #destroyed = false;
   #resize: CanvasResizeController | null = null;
   #visibility: CanvasVisibilityController | null = null;
+  /**
+   * Monotonic identity of the latest load attempt.
+   *
+   * Every load (`ngAfterViewInit` or a src/buffer/riveFile change) bumps this
+   * and captures the value in its asynchronous callbacks. A callback whose id
+   * no longer matches is a stale load (rapid switching) or belongs to a
+   * destroyed component and must be ignored completely.
+   */
   private loadRequestId = 0;
 
   constructor() {
@@ -269,8 +277,8 @@ export class RiveCanvasComponent implements AfterViewInit {
         const bindings = this.dataBindings();
         return !!bindings && path in bindings;
       },
-      onError: (error) => this.loadError.emit(error),
-      onChange: (event) => this.dataBindingChange.emit(event),
+      onError: (error) => this.handleBindingError(error),
+      onChange: (event) => this.handleBindingChange(event),
     });
     this.viewModelInstance = this.#dataBinding.instance;
 
@@ -361,8 +369,11 @@ export class RiveCanvasComponent implements AfterViewInit {
 
     // Auto cleanup on destroy
     this.#destroyRef.onDestroy(() => {
-      // Rive may fire callbacks (e.g. onStop) synchronously during cleanup();
-      // emitting on already-destroyed outputs triggers NG0953.
+      // Mark destroyed and invalidate every in-flight load generation first,
+      // so Rive callbacks that fire synchronously during cleanup() (e.g.
+      // onStop) or arrive later (late onLoad / lazy runtime promise) are all
+      // dropped before they can write signals or emit outputs. Emitting on an
+      // already-destroyed OutputRef logs NG0953.
       this.#destroyed = true;
       this.loadRequestId++;
       this.cleanupRive();
@@ -410,7 +421,8 @@ export class RiveCanvasComponent implements AfterViewInit {
           this.logger.warn(
             'No animation source provided (src, buffer, or riveFile)',
           );
-          this.emitError(
+          this.emitLoadError(
+            requestId,
             new RiveLoadError({
               message: 'No animation source provided',
               code: RiveErrorCode.NoSource,
@@ -432,7 +444,9 @@ export class RiveCanvasComponent implements AfterViewInit {
           alignment: this.alignment(),
         };
 
-        // Build typed Rive configuration
+        // Build typed Rive configuration.
+        // Every callback captures this load's requestId so completions from a
+        // superseded load (or from after destruction) can be rejected.
         const baseConfig = {
           canvas,
           autoplay: this.autoplay(),
@@ -440,15 +454,16 @@ export class RiveCanvasComponent implements AfterViewInit {
           useOffscreenRenderer: this.useOffscreenRenderer(),
           shouldDisableRiveListeners: this.shouldDisableRiveListeners(),
           automaticallyHandleEvents: this.automaticallyHandleEvents(),
-          onLoad: () => this.onLoad(),
-          onLoadError: (error?: unknown) => this.onLoadError(error),
-          onPlay: () => this.onPlay(),
-          onPause: () => this.onPause(),
-          onStop: () => this.onStop(),
-          onLoop: (event: RiveEvent) => this.onLoop(event),
-          onAdvance: (event: RiveEvent) => this.onAdvance(event),
-          onStateChange: (event: RiveEvent) => this.onStateChange(event),
-          onRiveEvent: (event: RiveEvent) => this.onRiveEvent(event),
+          onLoad: () => this.onLoad(requestId),
+          onLoadError: (error?: unknown) => this.onLoadError(requestId, error),
+          onPlay: () => this.onPlay(requestId),
+          onPause: () => this.onPause(requestId),
+          onStop: () => this.onStop(requestId),
+          onLoop: (event: RiveEvent) => this.onLoop(requestId, event),
+          onAdvance: (event: RiveEvent) => this.onAdvance(requestId, event),
+          onStateChange: (event: RiveEvent) =>
+            this.onStateChange(requestId, event),
+          onRiveEvent: (event: RiveEvent) => this.onRiveEvent(requestId, event),
         };
 
         // Add source (priority: riveFile > src > buffer)
@@ -473,13 +488,16 @@ export class RiveCanvasComponent implements AfterViewInit {
         const config = { ...baseConfig, ...sourceConfig, ...optionalConfig };
 
         const createRiveInstance = () => {
-          if (requestId !== this.loadRequestId) {
+          // The runtime lazy-init promise may resolve long after a switch or
+          // destruction: only the newest generation may construct the SDK.
+          if (!this.isActiveLoad(requestId)) {
             return;
           }
 
           const rive = new Rive(config);
 
-          if (requestId !== this.loadRequestId) {
+          // A switch (or destroy) can happen while the constructor runs.
+          if (!this.isActiveLoad(requestId)) {
             try {
               rive.cleanup();
             } catch (cleanupError) {
@@ -495,7 +513,9 @@ export class RiveCanvasComponent implements AfterViewInit {
 
           // Update public signal (riveReady will be emitted in onLoad)
           this.#ngZone.run(() => {
-            this.#riveInstance.set(this.#rive);
+            if (this.isActiveLoad(requestId)) {
+              this.#riveInstance.set(this.#rive);
+            }
           });
         };
 
@@ -509,11 +529,12 @@ export class RiveCanvasComponent implements AfterViewInit {
             createRiveInstance();
           })
           .catch((error) => {
-            if (requestId !== this.loadRequestId) {
+            if (!this.isActiveLoad(requestId)) {
               return;
             }
             this.logger.error('Failed to initialize Rive instance:', error);
-            this.emitError(
+            this.emitLoadError(
+              requestId,
               new RiveLoadError({
                 message: 'Failed to initialize Rive instance',
                 code: RiveErrorCode.InvalidFormat,
@@ -523,7 +544,8 @@ export class RiveCanvasComponent implements AfterViewInit {
           });
       } catch (error) {
         this.logger.error('Failed to initialize Rive instance:', error);
-        this.emitError(
+        this.emitLoadError(
+          requestId,
           new RiveLoadError({
             message: 'Failed to initialize Rive instance',
             code: RiveErrorCode.InvalidFormat,
@@ -534,8 +556,57 @@ export class RiveCanvasComponent implements AfterViewInit {
     });
   }
 
+  /**
+   * Whether the load generation `requestId` is still the active one and the
+   * component has not been destroyed.
+   *
+   * Each load captures its id in every Rive callback. Rapid src/buffer/
+   * riveFile switching bumps the id and cleans up the previous instance, and
+   * destruction bumps it too. Any callback carrying a stale id is a late
+   * completion of an old load and must not touch state or emit outputs.
+   */
+  private isActiveLoad(requestId: number): boolean {
+    return !this.#destroyed && requestId === this.loadRequestId;
+  }
+
+  /**
+   * Emit a load error only when the given load generation is still current.
+   */
+  private emitLoadError(requestId: number, error: Error): void {
+    if (!this.isActiveLoad(requestId)) return;
+    this.emitError(error);
+  }
+
+  /**
+   * Forward a ViewModel controller error to `loadError`.
+   * The controller outlives individual loads but is cleaned up on switch and
+   * destroy; this guard additionally guarantees silence after destruction.
+   */
+  private handleBindingError(error: Error): void {
+    if (this.#destroyed) return;
+    this.#ngZone.run(() => {
+      if (!this.#destroyed) this.loadError.emit(error);
+    });
+  }
+
+  /**
+   * Forward a ViewModel property change to `dataBindingChange`.
+   * Late subscription callbacks after cleanup/destroy are dropped.
+   */
+  private handleBindingChange(event: DataBindingChangeEvent): void {
+    if (this.#destroyed) return;
+    this.#ngZone.run(() => {
+      if (!this.#destroyed) this.dataBindingChange.emit(event);
+    });
+  }
+
   // Event handlers (run inside Angular zone for change detection)
-  private onLoad(): void {
+  private onLoad(requestId: number): void {
+    // A late onLoad from a superseded load (rapid switching) or from after
+    // destruction must never write isLoaded/riveInstance and must not emit
+    // loaded or riveReady — only the newest load may publish its result.
+    if (!this.isActiveLoad(requestId)) return;
+
     // Validate loaded configuration
     if (this.#rive) {
       const validationErrors = validateConfiguration(
@@ -551,6 +622,7 @@ export class RiveCanvasComponent implements AfterViewInit {
       // Emit validation errors via loadError output
       if (validationErrors.length > 0) {
         this.#ngZone.run(() => {
+          if (!this.isActiveLoad(requestId)) return;
           validationErrors.forEach((err) => this.loadError.emit(err));
         });
       }
@@ -570,6 +642,9 @@ export class RiveCanvasComponent implements AfterViewInit {
     }
 
     this.#ngZone.run(() => {
+      // Re-check inside the zone; the generation can only change synchronously
+      // from another call on the same stack, but keep the boundary explicit.
+      if (!this.isActiveLoad(requestId)) return;
       this.#isLoaded.set(true);
       this.loaded.emit();
       // Emit riveReady after animation is fully loaded
@@ -579,8 +654,11 @@ export class RiveCanvasComponent implements AfterViewInit {
     });
   }
 
-  private onLoadError(originalError?: unknown): void {
+  private onLoadError(requestId: number, originalError?: unknown): void {
+    if (!this.isActiveLoad(requestId)) return;
+
     this.#ngZone.run(() => {
+      if (!this.isActiveLoad(requestId)) return;
       // Determine probable cause and code
       let code = RiveErrorCode.NetworkError;
       let message = 'Failed to load Rive animation';
@@ -606,8 +684,8 @@ export class RiveCanvasComponent implements AfterViewInit {
     });
   }
 
-  private onPlay(): void {
-    if (this.#destroyed) return;
+  private onPlay(requestId: number): void {
+    if (!this.isActiveLoad(requestId)) return;
     this.#ngZone.run(() => {
       this.#isPlaying.set(true);
       this.#isPaused.set(false);
@@ -615,8 +693,8 @@ export class RiveCanvasComponent implements AfterViewInit {
     });
   }
 
-  private onPause(): void {
-    if (this.#destroyed) return;
+  private onPause(requestId: number): void {
+    if (!this.isActiveLoad(requestId)) return;
     this.#ngZone.run(() => {
       this.#isPlaying.set(false);
       this.#isPaused.set(true);
@@ -624,8 +702,8 @@ export class RiveCanvasComponent implements AfterViewInit {
     });
   }
 
-  private onStop(): void {
-    if (this.#destroyed) return;
+  private onStop(requestId: number): void {
+    if (!this.isActiveLoad(requestId)) return;
     this.#ngZone.run(() => {
       this.#isPlaying.set(false);
       this.#isPaused.set(false);
@@ -633,8 +711,8 @@ export class RiveCanvasComponent implements AfterViewInit {
     });
   }
 
-  private onLoop(event: RiveEvent): void {
-    if (this.#destroyed) return;
+  private onLoop(requestId: number, event: RiveEvent): void {
+    if (!this.isActiveLoad(requestId)) return;
     this.#ngZone.run(() => {
       this.animationLoop.emit(event);
     });
@@ -643,18 +721,18 @@ export class RiveCanvasComponent implements AfterViewInit {
   /**
    * Forwarded from Rive `onAdvance`; kept outside the Angular zone intentionally.
    */
-  private onAdvance(event: RiveEvent): void {
-    if (this.#destroyed) return;
+  private onAdvance(requestId: number, event: RiveEvent): void {
+    if (!this.isActiveLoad(requestId)) return;
     this.animationAdvance.emit(event);
   }
 
-  private onStateChange(event: RiveEvent): void {
-    if (this.#destroyed) return;
+  private onStateChange(requestId: number, event: RiveEvent): void {
+    if (!this.isActiveLoad(requestId)) return;
     this.#ngZone.run(() => this.stateChange.emit(event));
   }
 
-  private onRiveEvent(event: RiveEvent): void {
-    if (this.#destroyed) return;
+  private onRiveEvent(requestId: number, event: RiveEvent): void {
+    if (!this.isActiveLoad(requestId)) return;
     this.#ngZone.run(() => this.riveEvent.emit(event));
   }
 
@@ -962,9 +1040,15 @@ export class RiveCanvasComponent implements AfterViewInit {
 
   /**
    * Emit an error through `loadError` inside the Angular zone.
+   * Silently drops the error after the component is destroyed so late
+   * imperative/controller errors cannot trigger NG0953.
    */
   private emitError(error: Error): void {
-    this.#ngZone.run(() => this.loadError.emit(error));
+    if (this.#destroyed) return;
+    this.#ngZone.run(() => {
+      if (this.#destroyed) return;
+      this.loadError.emit(error);
+    });
   }
 
   /**

@@ -1,13 +1,15 @@
 import { ComponentFixture, TestBed } from '@angular/core/testing';
 import { RiveCanvasComponent } from './rive-canvas.component';
-import { ElementObserver } from '../utils';
+import { ElementObserver, RIVE_RUNTIME_CONFIG } from '../utils';
 import {
   Rive,
   RiveFile,
+  Layout,
   Fit,
   Alignment,
   EventType,
   LoopType,
+  RuntimeLoader,
   type RiveParameters,
 } from '../rive-sdk';
 
@@ -1725,5 +1727,350 @@ describe('RiveCanvasComponent', () => {
         }, 0);
       }, 0);
     });
+  });
+
+  describe('Load race conditions (generation guard)', () => {
+    interface RaceSession {
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      rive: any;
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      config: any;
+    }
+
+    const createRaceMockRive = () => ({
+      cleanup: jest.fn(),
+      play: jest.fn(),
+      pause: jest.fn(),
+      stop: jest.fn(),
+      reset: jest.fn(),
+      resizeDrawingSurfaceToCanvas: jest.fn(),
+      startRendering: jest.fn(),
+      stopRendering: jest.fn(),
+      stateMachineInputs: jest.fn(() => [] as unknown[]),
+      setTextRunValue: jest.fn(),
+      setTextRunValueAtPath: jest.fn(),
+      bindViewModelInstance: jest.fn(),
+      defaultViewModel: jest.fn(),
+      viewModelByName: jest.fn(),
+      viewModelByIndex: jest.fn(),
+      viewModelCount: 0,
+      artboardNames: [] as string[],
+      animationNames: [] as string[],
+      stateMachineNames: [] as string[],
+    });
+
+    const installSessionFactory = (): RaceSession[] => {
+      const sessions: RaceSession[] = [];
+      (Rive as jest.MockedClass<typeof Rive>).mockImplementation(
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        (config: any) => {
+          const rive = createRaceMockRive();
+          sessions.push({ rive, config });
+          return rive as unknown as Rive;
+        },
+      );
+      return sessions;
+    };
+
+    it('rapid consecutive switches keep only the latest instance effective', () => {
+      const sessions = installSessionFactory();
+
+      const loadedSpy = jest.fn();
+      const riveReadySpy = jest.fn();
+      const loadErrorSpy = jest.fn();
+      component.loaded.subscribe(loadedSpy);
+      component.riveReady.subscribe(riveReadySpy);
+      component.loadError.subscribe(loadErrorSpy);
+
+      // First load (src is set before the initial detectChanges, so view init
+      // performs the first load).
+      fixture.componentRef.setInput('src', 'file-a.riv');
+      fixture.detectChanges();
+      expect(sessions).toHaveLength(1);
+
+      // Two rapid switches without letting any async completion settle.
+      fixture.componentRef.setInput('src', 'file-b.riv');
+      fixture.detectChanges();
+      expect(sessions).toHaveLength(2);
+
+      fixture.componentRef.setInput('src', 'file-c.riv');
+      fixture.detectChanges();
+      expect(sessions).toHaveLength(3);
+
+      const [first, second, latest] = sessions;
+
+      // Each switch cleans up the previous instance before the new one is used.
+      expect(first.rive.cleanup).toHaveBeenCalledTimes(1);
+      expect(second.rive.cleanup).toHaveBeenCalledTimes(1);
+      expect(latest.rive.cleanup).not.toHaveBeenCalled();
+
+      // Late asynchronous completions of the two superseded loads must be
+      // dropped: no signal writes and no loaded/riveReady/loadError emissions.
+      first.config.onLoad();
+      second.config.onLoad();
+      first.config.onLoadError?.(new Error('late 404 for file-a'));
+      second.config.onLoadError?.(new Error('late format for file-b'));
+
+      expect(loadedSpy).not.toHaveBeenCalled();
+      expect(riveReadySpy).not.toHaveBeenCalled();
+      expect(loadErrorSpy).not.toHaveBeenCalled();
+      expect(component.isLoaded()).toBe(false);
+      expect(component.riveInstance()).toBe(latest.rive);
+
+      // Only the newest load's completion is published, exactly once.
+      latest.config.onLoad();
+
+      expect(component.isLoaded()).toBe(true);
+      expect(component.riveInstance()).toBe(latest.rive);
+      expect(loadedSpy).toHaveBeenCalledTimes(1);
+      expect(riveReadySpy).toHaveBeenCalledTimes(1);
+      expect(riveReadySpy).toHaveBeenCalledWith(latest.rive);
+
+      // Still-later callbacks from older generations change nothing.
+      first.config.onLoad();
+      second.config.onLoadError?.(new Error('even later stale error'));
+      expect(loadedSpy).toHaveBeenCalledTimes(1);
+      expect(riveReadySpy).toHaveBeenCalledTimes(1);
+      expect(loadErrorSpy).not.toHaveBeenCalled();
+      expect(component.isLoaded()).toBe(true);
+    });
+
+    it('guards races across src, buffer and riveFile switches', () => {
+      const sessions = installSessionFactory();
+      const mockRiveFile = {} as RiveFile;
+      const buffer = new ArrayBuffer(64);
+
+      fixture.componentRef.setInput('src', 'src-a.riv');
+      fixture.detectChanges();
+      expect(sessions).toHaveLength(1);
+
+      fixture.componentRef.setInput('src', undefined);
+      fixture.componentRef.setInput('buffer', buffer);
+      fixture.detectChanges();
+      expect(sessions).toHaveLength(2);
+      expect(sessions[1].config.buffer).toBe(buffer);
+
+      fixture.componentRef.setInput('buffer', undefined);
+      fixture.componentRef.setInput('riveFile', mockRiveFile);
+      fixture.detectChanges();
+      expect(sessions).toHaveLength(3);
+      expect(sessions[2].config.riveFile).toBe(mockRiveFile);
+
+      // Stale callbacks from the src and buffer generations are ignored.
+      sessions[0].config.onLoad();
+      sessions[1].config.onLoad();
+      expect(component.isLoaded()).toBe(false);
+
+      // The riveFile generation wins.
+      sessions[2].config.onLoad();
+      expect(component.isLoaded()).toBe(true);
+      expect(component.riveInstance()).toBe(sessions[2].rive);
+    });
+
+    it('updates fit and alignment via layout only, without rebuilding the instance', () => {
+      const sessions = installSessionFactory();
+      const layoutMock = Layout as jest.MockedClass<typeof Layout>;
+
+      fixture.componentRef.setInput('src', 'layout.riv');
+      fixture.componentRef.setInput('fit', Fit.Contain);
+      fixture.componentRef.setInput('alignment', Alignment.Center);
+      fixture.detectChanges();
+
+      expect(sessions).toHaveLength(1);
+      const rive = sessions[0].rive;
+
+      // The initial layout is built into the Rive configuration.
+      expect(layoutMock.mock.calls[0]).toEqual([
+        { fit: Fit.Contain, alignment: Alignment.Center },
+      ]);
+
+      // Adjust layout while the animation is "playing".
+      fixture.componentRef.setInput('fit', Fit.Cover);
+      fixture.componentRef.setInput('alignment', Alignment.TopLeft);
+      fixture.detectChanges();
+
+      // No reload / no new Rive construction: fit/alignment only update layout.
+      expect(sessions).toHaveLength(1);
+      expect(Rive).toHaveBeenCalledTimes(1);
+
+      // The layout effect creates a fresh Layout with the new parameters and
+      // assigns it to the very same Rive instance.
+      expect(layoutMock.mock.calls).toHaveLength(2);
+      expect(layoutMock.mock.calls[1]).toEqual([
+        { fit: Fit.Cover, alignment: Alignment.TopLeft },
+      ]);
+      expect(rive.layout).toBe(layoutMock.mock.instances[1]);
+    });
+
+    it('silences every late callback after destruction without NG0953', () => {
+      const sessions = installSessionFactory();
+      const warnSpy = jest
+        .spyOn(console, 'warn')
+        .mockImplementation(() => undefined);
+
+      const loadedSpy = jest.fn();
+      const riveReadySpy = jest.fn();
+      const loadErrorSpy = jest.fn();
+      const playSpy = jest.fn();
+      const pauseSpy = jest.fn();
+      const stopSpy = jest.fn();
+      const loopSpy = jest.fn();
+      const advanceSpy = jest.fn();
+      const stateChangeSpy = jest.fn();
+      const riveEventSpy = jest.fn();
+      component.loaded.subscribe(loadedSpy);
+      component.riveReady.subscribe(riveReadySpy);
+      component.loadError.subscribe(loadErrorSpy);
+      component.animationPlay.subscribe(playSpy);
+      component.animationPause.subscribe(pauseSpy);
+      component.animationStop.subscribe(stopSpy);
+      component.animationLoop.subscribe(loopSpy);
+      component.animationAdvance.subscribe(advanceSpy);
+      component.stateChange.subscribe(stateChangeSpy);
+      component.riveEvent.subscribe(riveEventSpy);
+
+      fixture.componentRef.setInput('src', 'destroy-me.riv');
+      fixture.detectChanges();
+      expect(sessions).toHaveLength(1);
+      const session = sessions[0];
+
+      // Destroy the component, then let all kinds of late callbacks arrive.
+      fixture.destroy();
+
+      session.config.onLoad();
+      session.config.onLoadError?.(new Error('late load error after destroy'));
+      session.config.onPlay?.();
+      session.config.onPause?.();
+      session.config.onStop?.();
+      session.config.onLoop?.({ type: EventType.Loop });
+      session.config.onAdvance?.({ type: EventType.Advance });
+      session.config.onStateChange?.({ type: EventType.StateChange });
+      session.config.onRiveEvent?.({ type: EventType.RiveEvent });
+
+      expect(loadedSpy).not.toHaveBeenCalled();
+      expect(riveReadySpy).not.toHaveBeenCalled();
+      expect(loadErrorSpy).not.toHaveBeenCalled();
+      expect(playSpy).not.toHaveBeenCalled();
+      expect(pauseSpy).not.toHaveBeenCalled();
+      expect(stopSpy).not.toHaveBeenCalled();
+      expect(loopSpy).not.toHaveBeenCalled();
+      expect(advanceSpy).not.toHaveBeenCalled();
+      expect(stateChangeSpy).not.toHaveBeenCalled();
+      expect(riveEventSpy).not.toHaveBeenCalled();
+
+      // Cleanup reset the signals; late callbacks must not republish them.
+      expect(component.isLoaded()).toBe(false);
+      expect(component.isPlaying()).toBe(false);
+      expect(component.isPaused()).toBe(false);
+      expect(component.riveInstance()).toBeNull();
+
+      // Angular's OutputEmitterRef emits NG0953 via console.warn when an
+      // output is emitted after destruction; our guards prevent that path.
+      expect(warnSpy).not.toHaveBeenCalledWith(
+        expect.stringContaining('NG0953'),
+      );
+      warnSpy.mockRestore();
+    });
+  });
+});
+
+describe('RiveCanvasComponent lazy runtime initialization race', () => {
+  let fixture: ComponentFixture<RiveCanvasComponent>;
+  let component: RiveCanvasComponent;
+  let sessions: Array<{ rive: unknown; config: Record<string, unknown> }>;
+
+  const flushMacrotasks = () =>
+    new Promise<void>((resolve) => setTimeout(resolve, 0));
+
+  beforeEach(async () => {
+    TestBed.resetTestingModule();
+    sessions = [];
+    (Rive as jest.MockedClass<typeof Rive>).mockImplementation(
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      (config: any) => {
+        const rive = {
+          cleanup: jest.fn(),
+          viewModelCount: 0,
+          artboardNames: [],
+          animationNames: [],
+          stateMachineNames: [],
+        };
+        sessions.push({ rive, config });
+        return rive as unknown as Rive;
+      },
+    );
+
+    await TestBed.configureTestingModule({
+      imports: [RiveCanvasComponent],
+      providers: [{ provide: RIVE_RUNTIME_CONFIG, useValue: { lazy: true } }],
+    }).compileComponents();
+
+    fixture = TestBed.createComponent(RiveCanvasComponent);
+    component = fixture.componentInstance;
+  });
+
+  afterEach(() => {
+    jest.clearAllMocks();
+  });
+
+  it('ignores the lazy runtime promise of a superseded load', async () => {
+    let resolveRuntime!: () => void;
+    const runtimeReady = new Promise<void>((resolve) => {
+      resolveRuntime = resolve;
+    });
+    (RuntimeLoader.awaitInstance as jest.Mock).mockReturnValue(runtimeReady);
+
+    const loadedSpy = jest.fn();
+    const riveReadySpy = jest.fn();
+    component.loaded.subscribe(loadedSpy);
+    component.riveReady.subscribe(riveReadySpy);
+
+    // First load is waiting on the lazy WASM runtime promise.
+    fixture.componentRef.setInput('src', 'lazy-a.riv');
+    fixture.detectChanges();
+    expect(sessions).toHaveLength(0);
+
+    // Switch again before the promise resolves.
+    fixture.componentRef.setInput('src', 'lazy-b.riv');
+    fixture.detectChanges();
+    expect(sessions).toHaveLength(0);
+
+    // The shared runtime initialization completes.
+    resolveRuntime();
+    await flushMacrotasks();
+
+    // Only the latest generation constructs a Rive instance.
+    expect(sessions).toHaveLength(1);
+    expect(sessions[0].config.src).toBe('lazy-b.riv');
+    expect(component.riveInstance()).toBe(sessions[0].rive);
+
+    // The winning load publishes exactly once; the stale generation never did.
+    (sessions[0].config as { onLoad: () => void }).onLoad();
+    expect(loadedSpy).toHaveBeenCalledTimes(1);
+    expect(riveReadySpy).toHaveBeenCalledTimes(1);
+    expect(riveReadySpy).toHaveBeenCalledWith(sessions[0].rive);
+
+    fixture.destroy();
+  });
+
+  it('never constructs or emits when the lazy runtime resolves after destroy', async () => {
+    (RuntimeLoader.awaitInstance as jest.Mock).mockResolvedValue(undefined);
+    const warnSpy = jest
+      .spyOn(console, 'warn')
+      .mockImplementation(() => undefined);
+    const loadedSpy = jest.fn();
+    component.loaded.subscribe(loadedSpy);
+
+    fixture.componentRef.setInput('src', 'lazy-destroy.riv');
+    fixture.detectChanges();
+
+    // Destroy while the runtime-init continuation is still pending.
+    fixture.destroy();
+    await flushMacrotasks();
+
+    expect(sessions).toHaveLength(0);
+    expect(loadedSpy).not.toHaveBeenCalled();
+    expect(warnSpy).not.toHaveBeenCalledWith(expect.stringContaining('NG0953'));
+    warnSpy.mockRestore();
   });
 });

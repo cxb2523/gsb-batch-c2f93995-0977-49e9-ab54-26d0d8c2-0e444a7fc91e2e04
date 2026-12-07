@@ -1,6 +1,7 @@
 import {
   ChangeDetectionStrategy,
   Component,
+  DestroyRef,
   ViewContainerRef,
   effect,
   inject,
@@ -53,6 +54,7 @@ import type { RiveHandle } from './rive-handle';
 export class RiveStage {
   readonly #renderer = inject(RendererService);
   readonly #loader = inject(RiveLoaderService);
+  readonly #destroyRef = inject(DestroyRef);
   protected readonly host = viewChild.required('host', {
     read: ViewContainerRef,
   });
@@ -94,8 +96,17 @@ export class RiveStage {
   protected readonly loading = signal(true);
 
   #mountId = 0;
+  #destroyed = false;
 
   constructor() {
+    // Invalidate any mount whose lazy renderer load is still in flight when the
+    // stage is destroyed, so the late resolution never creates a component in a
+    // destroyed ViewContainerRef or forwards callbacks from a dead stage.
+    this.#destroyRef.onDestroy(() => {
+      this.#destroyed = true;
+      this.#mountId++;
+    });
+
     effect(() => {
       const kind = this.renderer() ?? this.#renderer.renderer();
       untracked(() => void this.#mount(kind));
@@ -110,7 +121,10 @@ export class RiveStage {
     this.loading.set(true);
 
     const { component, injector } = await this.#loader.load(kind);
-    if (id !== this.#mountId) return; // a newer mount superseded this one
+    if (this.#destroyed || id !== this.#mountId) {
+      // Destroyed, or a newer mount (renderer switch) superseded this one.
+      return;
+    }
 
     const ref = host.createComponent(component, {
       environmentInjector: injector,
