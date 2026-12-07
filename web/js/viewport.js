@@ -60,9 +60,19 @@ export class Viewport {
     return { dir: norm(mul(f, -1)), col: [c[0] * k, c[1] * k, c[2] * k] };
   }
 
+  /**
+   * Current Wind Zone amplitude for this frame, driven by the zone's Main and
+   * Turbulence (turbulence modulates the envelope with the wind clock).
+   * Returns 0 whenever displacement must be exactly off: edit mode (not
+   * playing), Play paused, or no active Wind Zone / Main = 0. The renderer
+   * multiplies every sway term by this value, so 0 makes the vertex
+   * deformation — and therefore shadow, pick and outline — the rest pose.
+   */
   wind() {
-    const w = this.ed.objects.find((o) => o.type === 'wind' && this.ed.isActive(o));
-    return w ? (w.wind?.main ?? 0.5) * (1 + (w.wind?.turbulence ?? 0) * 0.5 * Math.sin(this.ed.time * 0.7)) : 0;
+    const ed = this.ed;
+    if (!ed.playing || ed.paused) return 0;
+    const w = ed.objects.find((o) => o.type === 'wind' && ed.isActive(o));
+    return w ? (w.wind?.main ?? 0.5) * (1 + (w.wind?.turbulence ?? 0) * 0.5 * Math.sin(ed.time * 0.7)) : 0;
   }
 
   frameData(items) {
@@ -78,7 +88,7 @@ export class Viewport {
     if (!items.length) { mn = [-5, 0, -5]; mx = [5, 5, 5]; }
     const center = mul(add(mn, mx), 0.5), radius = Math.min(120, Math.hypot(...sub(mx, mn)) / 2 + 1);
     return {
-      view: this.viewParams(), items, time: ed.time, wind: ed.playing ? this.wind() : 0,
+      view: this.viewParams(), items, time: ed.time, wind: this.wind(),
       lightDir: light.dir, lightCol: light.col, sceneCenter: center, sceneRadius: radius,
       game: this.isGame, grid: s.grid && !this.isGame, shadows: s.shadows, debug: this.isGame ? 0 : s.debug,
       fog: s.fog ? 0.006 : 0, width: this.canvas.width, height: this.canvas.height, bounds: { min: mn, max: mx },
@@ -90,6 +100,10 @@ export class Viewport {
     const ed = this.ed; if (!ed.renderer) return;
     const dt = Math.min(0.1, (t - this.lastT) / 1000); this.lastT = t;
     if (ed.playing && !ed.paused) { ed.time += dt; ed.dirty = true; }
+    // A pause/resume toggle changes the wind gate in frameData(); force a
+    // repaint so pausing immediately renders the zero-displacement rest pose
+    // on the lit, shadow, pick and outline paths.
+    if (ed.paused !== this._pauseState) { this._pauseState = ed.paused; ed.dirty = true; }
     if (this.fly(dt)) ed.dirty = true;
     if (ed.processThumbs()) ed.dirty = ed.dirty || false;
     if (!ed.dirty) return;

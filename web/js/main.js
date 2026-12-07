@@ -19,6 +19,7 @@ async function start() {
     window.RuneFlora = {
       version: ed.wasm.version(),
       editor: ed,
+      viewport: ui.vp,
       mcp: { list: mcp.list, call: mcp.call, guide: mcp.guide, handle: mcp.handle, request: mcp.request, serverInfo: mcp.serverInfo, transports: mcp.transports },
       help: () => mcp.guide(),
     };

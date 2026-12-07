@@ -226,7 +226,7 @@ export class UI {
     this.toolGroup = h('div', { class: 'tgroup' }, toolBtn('hand', ICON.hand, 'Q'), toolBtn('move', ICON.move, 'W'), toolBtn('rotate', ICON.rotate, 'E'), toolBtn('scale', ICON.scale, 'R'));
     const pivot = h('div', { class: 'tgroup' }, h('button', { class: 'tbtn', title: 'Pivot (tool handle position)' }, 'Pivot'), h('button', { class: 'tbtn', title: 'Global handle rotation' }, 'Global'));
     this.playBtn = h('button', { class: 'tbtn play', title: 'Play (Ctrl+P) — animates wind', html: ICON.play, onclick: () => this.togglePlay() });
-    this.pauseBtn = h('button', { class: 'tbtn', title: 'Pause', html: ICON.pause, onclick: () => { ed.paused = !ed.paused; this.pauseBtn.classList.toggle('on', ed.paused); } });
+    this.pauseBtn = h('button', { class: 'tbtn', title: 'Pause', html: ICON.pause, onclick: () => { ed.paused = !ed.paused; this.pauseBtn.classList.toggle('on', ed.paused); ed.dirty = true; } });
     const stepBtn = h('button', { class: 'tbtn', title: 'Step', html: ICON.step, onclick: () => { ed.time += 1 / 30; ed.dirty = true; } });
     const center = h('div', { class: 'tgroup tcenter' }, this.playBtn, this.pauseBtn, stepBtn);
     const right = h('div', { class: 'right' },

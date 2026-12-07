@@ -70,18 +70,52 @@ export function forwardFromEuler(r) {
   return [Math.sin(y) * Math.cos(p), -Math.sin(p), Math.cos(y) * Math.cos(p)];
 }
 
+/**
+ * Single source of truth for the wind vertex displacement.
+ *
+ * This chunk is textually injected into EVERY mesh vertex program: the lit
+ * shading pass (VS_MESH + FS_LIT), the shadow-depth pass and the GPU id-pick /
+ * selection-outline mask passes (VS_MESH + FS_DEPTH). All three render paths
+ * therefore compile and run the exact same windDisplace() formula with the same
+ * uTime/uWind uniforms and the same world-position phase, so the shadow map,
+ * click hit-test and orange outline can never drift away from the visible
+ * swaying foliage.
+ *
+ * uWind carries the Wind Zone amplitude (main * turbulence envelope). The phase
+ * is derived from the instance's WORLD translation (model[3]) so plants at
+ * different world positions sway out of sync. Every term is multiplied by
+ * wind: when uWind === 0 (edit mode, paused, or Wind Main = 0) the displacement
+ * is bit-for-bit zero and static framing/thumbnails are unchanged.
+ */
+const WIND_GLSL = `
+uniform float uTime;
+uniform float uWind;
+uniform float uFoliage;
+vec3 windDisplace(vec3 aPos, mat4 model, float time, float wind, float foliage) {
+  float h = max(aPos.y, 0.0);
+  float ph = model[3].x * 0.37 + model[3].z * 0.23;
+  float sway = (sin(time * 1.1 + ph) * 0.6 + sin(time * 2.3 + ph * 1.7) * 0.25) * wind;
+  vec3 d = vec3(sway * h * h * 0.012, 0.0, sway * h * h * 0.006);
+  if (foliage > 0.5) {
+    d += wind * 0.02 * vec3(
+      sin(time * 6.0 + aPos.x * 13.0 + aPos.y * 7.0),
+      sin(time * 7.3 + aPos.z * 11.0),
+      sin(time * 5.1 + aPos.y * 9.0));
+  }
+  return d;
+}
+`;
+
 const VS_MESH = `#version 300 es
 precision highp float;
 layout(location=0) in vec3 aPos; layout(location=1) in vec3 aNrm; layout(location=2) in vec2 aUv;
-uniform mat4 uVP; uniform mat4 uModel; uniform float uTime; uniform float uWind; uniform float uFoliage;
+uniform mat4 uVP; uniform mat4 uModel;
+${WIND_GLSL}
 out vec3 vWorld; out vec3 vNrm; out vec2 vUv;
 void main(){
   vec4 w = uModel * vec4(aPos, 1.0);
-  float h = max(aPos.y, 0.0);
-  float ph = uModel[3].x * 0.37 + uModel[3].z * 0.23;
-  float sway = (sin(uTime * 1.1 + ph) * 0.6 + sin(uTime * 2.3 + ph * 1.7) * 0.25) * uWind;
-  w.x += sway * h * h * 0.012; w.z += sway * h * h * 0.006;
-  if (uFoliage > 0.5) w.xyz += uWind * 0.02 * vec3(sin(uTime*6.0 + aPos.x*13.0 + aPos.y*7.0), sin(uTime*7.3 + aPos.z*11.0), sin(uTime*5.1 + aPos.y*9.0));
+  // Identical wind deformation for lit / shadow-depth / pick-id / outline-mask.
+  w.xyz += windDisplace(aPos, uModel, uTime, uWind, uFoliage);
   vWorld = w.xyz; vNrm = mat3(uModel) * aNrm; vUv = aUv;
   gl_Position = uVP * w;
 }`;
@@ -359,7 +393,10 @@ export class Renderer {
         if (!s.count) continue;
         const m = it.materials[s.name] || this.defaultMat;
         gl.uniform1f(u.uFoliage, m.foliage ? 1 : 0);
-        gl.uniform1f(u.uCutout, mode === 'mask' ? 0 : m.cutout);
+        // The outline mask must keep the same alpha-tested leaf silhouette as the
+        // lit/depth/id passes; forcing cutout to 0 here would mask whole cards and
+        // make the orange stroke trace static rectangles instead of the blown leaves.
+        gl.uniform1f(u.uCutout, m.cutout);
         gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, m.albedo);
         if (mode === 'lit') {
           gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, m.normal);
