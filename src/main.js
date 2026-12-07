@@ -23,9 +23,8 @@ import {
   decodeTissueVolume,
   readTissueFraction,
   buildTissueNativeHeaderOverrides,
-  buildCatLiteRgbaComposite,
   buildRasHdrOverrides,
-  updateCatLiteRgbaOpacity,
+  createPveOverlayCache,
   computeCatLiteStats,
   buildCatLiteStatsCsv,
 } from './pve-overlay.js'
@@ -275,8 +274,8 @@ async function main() {
   //   { kind: 'labels', entry, rawImage, labels (Uint8Array), colormap, fullLut, stats: null }
   //   { kind: 'mask', entry, rawImage, rawMask, mask (Uint8Array), stats: null }
   //   { kind: 'tissues', entry, maps: [gm, wm, csf] (zero-copy Uint8Array or Float32Array),
-  //     rawTissues: { gm, wm, csf }, tissues, rgba,
-  //     activeAlphaOffsets, activeBaseAlpha, rasLayout, overlay, stats: null }
+  //     rawTissues: { gm, wm, csf }, tissues, pve (createPveOverlayCache: owns rgba +
+  //     activeAlphaOffsets + activeBaseAlpha as one generation), overlay, stats: null }
   let isolatedLabel = null
   let isolatedTissueIndex = null
   let isolationHudData = null
@@ -467,7 +466,9 @@ async function main() {
     const opacity = Number(opacitySlider1.value)
     if (seg?.kind === 'tissues' && nv.volumes[1] === seg.overlay) {
       if (opacity > 0) {
-        updateCatLiteRgbaOpacity(seg.rgba, seg.activeAlphaOffsets, seg.activeBaseAlpha, opacity)
+        // Alpha-only incremental update against the current cache generation;
+        // no-op if the cache was released (viewer switch / volume reload).
+        seg.pve.setOpacity(opacity)
       }
       seg.overlay.opacity = opacity
       refreshOverlayOnly({ dataChanged: true, allowAffineFastPath: false })
@@ -489,9 +490,21 @@ async function main() {
 
   function removeOverlaysNoRender() {
     resetIsolationState()
+    releasePveCache()
     while (nv.model.volumes.length > 1) {
       nv.model.removeVolume(nv.model.volumes.length - 1)
     }
+  }
+
+  // Drop the PVE buffer generation so no queued slider callback can write into
+  // a detached RGBA array after the overlay is swapped or the base volume reloads.
+  function releasePveCache() {
+    if (seg?.kind === 'tissues') seg.pve.release()
+  }
+
+  function clearSeg() {
+    releasePveCache()
+    seg = null
   }
 
   async function removeOverlays() {
@@ -640,16 +653,9 @@ async function main() {
   function applyTissueIsolation() {
     if (seg?.kind !== 'tissues') return
     const opacity = Number(opacitySlider1.value)
-    const rebuilt = buildCatLiteRgbaComposite(
-      seg.maps,
-      seg.entry,
-      isolatedTissueIndex,
-      opacity,
-      seg.rasLayout,
-    )
-    seg.rgba = rebuilt.rgba
-    seg.activeAlphaOffsets = rebuilt.activeAlphaOffsets
-    seg.activeBaseAlpha = rebuilt.activeBaseAlpha
+    // Atomic re-composite: rgba + alpha offset/base tables are swapped together
+    // as one generation, so the opacity fast path can never target stale pixels.
+    const rebuilt = seg.pve.compose({ isolatedIndex: isolatedTissueIndex, opacity })
     seg.overlay.img = rebuilt.rgba
     seg.overlay.opacity = opacity
 
@@ -875,7 +881,14 @@ async function main() {
               }
             : null
 
-        const comp = buildCatLiteRgbaComposite(tissueMaps, entry, null, opacity, rasLayout)
+        const pve = createPveOverlayCache()
+        const comp = pve.compose({
+          maps: tissueMaps,
+          modelEntry: entry,
+          isolatedIndex: null,
+          opacity,
+          rasLayout,
+        })
         const rasVolOverrides = comp.isRasOrdered
           ? {
               dims: [...rasLayout.dimsRAS],
@@ -923,10 +936,7 @@ async function main() {
             csf: result.tissues.csf,
           },
           tissues: comp.tissues,
-          rasLayout: comp.isRasOrdered ? rasLayout : null,
-          rgba: comp.rgba,
-          activeAlphaOffsets: comp.activeAlphaOffsets,
-          activeBaseAlpha: comp.activeBaseAlpha,
+          pve,
           overlay: addedOverlay,
           stats: null,
         }
@@ -1087,7 +1097,7 @@ async function main() {
       setStatusSegments([entry.shortLabel, `${(elapsedMs / 1000).toFixed(1)} s`, backend])
     } catch (error) {
       if (!seg || clearedPrevious) {
-        seg = null
+        clearSeg()
         updateActiveModelBadge(null)
         restoreBgOpacity(false)
         await removeOverlays()
@@ -1860,7 +1870,7 @@ async function main() {
     try {
       const scene = files.find((f) => hasExt(['NVD'], f))
       if (scene) {
-        seg = null
+        clearSeg()
         savedBgOpacity = null
         resetIsolationState()
         modelSelect.value = ''
@@ -2226,7 +2236,7 @@ async function main() {
   // Replacing base volume clears active segmentation state
   nv.addEventListener('volumeLoaded', () => {
     if (nv.volumes.length > 1) return
-    seg = null
+    clearSeg()
     resetIsolationState()
     updateActiveModelBadge(null)
     modelSelect.value = ''

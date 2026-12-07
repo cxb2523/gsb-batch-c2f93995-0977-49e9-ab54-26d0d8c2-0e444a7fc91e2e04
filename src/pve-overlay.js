@@ -331,6 +331,134 @@ export function buildRasHdrOverrides(base, rasLayout) {
 }
 
 /**
+ * Owning cache for one PVE overlay generation.
+ *
+ * The display buffer (`rgba`), the fast-path alpha offset table
+ * (`activeAlphaOffsets`) and the base alpha table (`activeBaseAlpha`) are only
+ * ever replaced together, inside `compose()`, so the offset table can never
+ * point into a stale RGBA array. Any input change (isolation index, opacity,
+ * RAS layout, model tissue config, or the tissue maps themselves) goes through
+ * `compose()` and atomically swaps all three buffers; `setOpacity()` is the
+ * only mutator and always targets the buffers of the latest generation.
+ * `release()` drops every reference (viewer switch / base-volume reload) so a
+ * queued slider callback can no longer write into a detached RGBA array.
+ */
+export function createPveOverlayCache() {
+  let inputs = null // { maps, modelEntry, rasLayout (effective, null when native order) }
+  let buffers = null // { rgba, activeAlphaOffsets, activeBaseAlpha, tissues, isRasOrdered }
+  let isolatedIndex = null
+  let opacity = 1
+  let generation = 0
+
+  const clampOpacity = (v) => Math.max(0, Math.min(1, Number(v) || 0))
+
+  const cache = {
+    /**
+     * Re-composite from scratch. Unspecified inputs keep their previous values
+     * (maps/modelEntry/rasLayout default to the last compose, isolation and
+     * opacity to the current state). Returns the new buffer bundle.
+     */
+    compose(next = {}) {
+      const maps = next.maps ?? inputs?.maps
+      if (!maps) throw new Error('createPveOverlayCache.compose requires tissue maps')
+      const modelEntry = next.modelEntry !== undefined ? next.modelEntry : inputs?.modelEntry
+      const rasLayout =
+        next.rasLayout !== undefined ? next.rasLayout : (inputs?.rasLayout ?? null)
+      isolatedIndex = next.isolatedIndex !== undefined ? next.isolatedIndex : isolatedIndex
+      opacity = next.opacity !== undefined ? clampOpacity(next.opacity) : opacity
+
+      const comp = buildCatLiteRgbaComposite(maps, modelEntry, isolatedIndex, opacity, rasLayout)
+      // Single atomic swap: buffers below always describe the same generation.
+      inputs = { maps, modelEntry, rasLayout: comp.isRasOrdered ? rasLayout : null }
+      buffers = {
+        rgba: comp.rgba,
+        activeAlphaOffsets: comp.activeAlphaOffsets,
+        activeBaseAlpha: comp.activeBaseAlpha,
+        tissues: comp.tissues,
+        isRasOrdered: comp.isRasOrdered,
+      }
+      generation++
+      return buffers
+    },
+
+    /**
+     * Incremental alpha-only update for slider drags. Writes exclusively into
+     * the current generation's `rgba` via its own offset table. Returns false
+     * (no-op) when the cache has been released or never composed.
+     */
+    setOpacity(nextOpacity) {
+      if (!buffers) return false
+      opacity = clampOpacity(nextOpacity)
+      updateCatLiteRgbaOpacity(
+        buffers.rgba,
+        buffers.activeAlphaOffsets,
+        buffers.activeBaseAlpha,
+        opacity,
+      )
+      return true
+    },
+
+    /**
+     * NIfTI header overrides for exporting the *current* display buffer:
+     * DT_RGBA32 with unit scaling, plus RAS dims/affine when the buffer is
+     * stored in NiiVue's RAS voxel order. Returns null when released.
+     */
+    buildExportHdrOverrides(base) {
+      if (!buffers) return null
+      return {
+        ...(buffers.isRasOrdered ? buildRasHdrOverrides(base, inputs.rasLayout) : {}),
+        datatypeCode: 2304, // DT_RGBA32
+        numBitsPerVoxel: 32,
+        scl_slope: 1,
+        scl_inter: 0,
+        cal_min: 0,
+        cal_max: 255,
+        intent_code: 1001,
+      }
+    },
+
+    /** Drop all buffer references (viewer switch / base-volume reload). */
+    release() {
+      inputs = null
+      buffers = null
+      isolatedIndex = null
+    },
+
+    get rgba() {
+      return buffers?.rgba ?? null
+    },
+    get activeAlphaOffsets() {
+      return buffers?.activeAlphaOffsets ?? null
+    },
+    get activeBaseAlpha() {
+      return buffers?.activeBaseAlpha ?? null
+    },
+    get tissues() {
+      return buffers?.tissues ?? null
+    },
+    get isRasOrdered() {
+      return buffers?.isRasOrdered ?? false
+    },
+    get rasLayout() {
+      return inputs?.rasLayout ?? null
+    },
+    get isolatedIndex() {
+      return isolatedIndex
+    },
+    get opacity() {
+      return opacity
+    },
+    get generation() {
+      return generation
+    },
+    get released() {
+      return buffers === null
+    },
+  }
+  return cache
+}
+
+/**
  * Fast (~1.5 ms) in-place alpha update when the overlay opacity slider drags.
  */
 export function updateCatLiteRgbaOpacity(rgba, activeAlphaOffsets, activeBaseAlpha, opacity) {

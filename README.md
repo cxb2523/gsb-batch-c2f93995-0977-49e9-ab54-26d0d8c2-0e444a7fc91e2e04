@@ -44,6 +44,15 @@ npm run test:unit   # Pure module unit tests
 npm run test:e2e    # Real-browser Playwright E2E suite (WebGPU, WebGL2, CPU WASM, Offline PWA)
 ```
 
+### Verifying the PVE tissue overlay in the browser
+
+1. `npm run dev`, open the printed URL, and run **¾🧠 Tissue fraction maps (GM/WM/CSF)** (`?model=pve` auto-runs it).
+2. **Opacity**: drag the OVL slider — the overlay fades smoothly while hue/saturation stay put (alpha-only update; RGB never changes).
+3. **Isolation**: Alt+click a tissue in any slice — only that tissue's tint remains and a HUD appears on the 3D tile; Alt+click it again (or press Esc) and the full GM/WM/CSF composite returns unchanged.
+4. **Renderer switch**: reload with `?viewer=webgl2` vs `?viewer=webgpu` — the overlay, isolation, and slider behave identically; reloading a volume (Open/drag-drop) clears the old overlay instead of ghost-writing into it.
+5. **Export**: Save → Native space downloads `*_gm/_wm/_csf_native.nii.gz` whose datatype/slope match the displayed maps (DT_UINT8, scl_slope=1/255 for zero-copy views); Save → Scene (.nvd) preserves the RAS transform of the RGBA overlay. Re-open an exported file in the viewer or FSLeyes to confirm alignment with the base scan.
+6. Console introspection: `window.__brainchop.seg.pve` exposes the overlay cache (`rgba`, `activeAlphaOffsets`, `generation`); `generation` increments on every re-composite (isolation toggle, model rerun).
+
 ### URL Flags for Power Users
 
 - `?model=mindgrab|mindmap|pve|mindsnap|mindmap-fast` — Auto-run a model on load
