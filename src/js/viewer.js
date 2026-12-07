@@ -50,6 +50,14 @@ function Viewer (viewerElement) {
     this.unfilteredTexture = null;
     this.canvasTexture = null;
 
+    // Track the canvas currently wrapped by the CanvasTextures and its backing
+    // store size. The processing chain resizes the shared working canvas when
+    // the input size changes; in that case the CanvasTextures must be rebuilt
+    // instead of keeping the old texture storage / dimensions.
+    this.textureCanvas = null;
+    this.textureCanvasWidth = 0;
+    this.textureCanvasHeight = 0;
+
     this.camera = new THREE.PerspectiveCamera(50, window.innerWidth / window.innerHeight, 1, 4000);
     this.camera.position.z = 100;
 
@@ -215,19 +223,55 @@ Viewer.prototype.getMaxAnisotropy = function () {
 Viewer.prototype.updateTexture = function (canvas, filtered, anisotropy) {
     anisotropy = Math.max(1, Math.min(anisotropy, this.getMaxAnisotropy()));
 
-    this.filteredTexture = this.filteredTexture === null ? new THREE.CanvasTexture(canvas, THREE.UVMapping, THREE.ClampToEdgeWrapping, THREE.ClampToEdgeWrapping, THREE.LinearFilter, THREE.LinearMipmapLinearFilter, THREE.RGBAFormat, THREE.UnsignedByteType, anisotropy) : this.filteredTexture;
-    this.unfilteredTexture = this.unfilteredTexture === null ? new THREE.CanvasTexture(canvas, THREE.UVMapping, THREE.ClampToEdgeWrapping, THREE.ClampToEdgeWrapping, THREE.LinearFilter, THREE.LinearFilter, THREE.RGBAFormat, THREE.UnsignedByteType, 0) : this.unfilteredTexture;
+    const canvasWidth = canvas.width;
+    const canvasHeight = canvas.height;
 
+    // The CanvasTextures own GL textures uploaded from this canvas. When the
+    // canvas element is swapped or its width/height change (the processing
+    // output follows the input size), the previously created textures still
+    // reference the old backing storage; dispose and recreate both variants so
+    // the preview always uploads the current canvas at the current size.
+    if (this.textureCanvas !== canvas || this.textureCanvasWidth !== canvasWidth || this.textureCanvasHeight !== canvasHeight) {
+        if (this.filteredTexture !== null) {
+            this.filteredTexture.dispose();
+        }
+
+        if (this.unfilteredTexture !== null) {
+            this.unfilteredTexture.dispose();
+        }
+
+        this.filteredTexture = null;
+        this.unfilteredTexture = null;
+        this.canvasTexture = null;
+
+        this.textureCanvas = canvas;
+        this.textureCanvasWidth = canvasWidth;
+        this.textureCanvasHeight = canvasHeight;
+    }
+
+    if (this.filteredTexture === null) {
+        this.filteredTexture = new THREE.CanvasTexture(canvas, THREE.UVMapping, THREE.ClampToEdgeWrapping, THREE.ClampToEdgeWrapping, THREE.LinearFilter, THREE.LinearMipmapLinearFilter, THREE.RGBAFormat, THREE.UnsignedByteType, anisotropy);
+    }
+
+    if (this.unfilteredTexture === null) {
+        this.unfilteredTexture = new THREE.CanvasTexture(canvas, THREE.UVMapping, THREE.ClampToEdgeWrapping, THREE.ClampToEdgeWrapping, THREE.LinearFilter, THREE.LinearFilter, THREE.RGBAFormat, THREE.UnsignedByteType, 1);
+    }
+
+    // Filtering / anisotropy changes happen without a canvas resize: update
+    // the cached parameters in place and force a re-upload / state refresh.
     this.filteredTexture.anisotropy = anisotropy;
+    this.filteredTexture.needsUpdate = true;
+    this.unfilteredTexture.needsUpdate = true;
+
     this.canvasTexture = filtered ? this.filteredTexture : this.unfilteredTexture;
     this.canvasTexture.needsUpdate = true;
 
-    this.material.matcap = this.canvasTexture; 
+    this.material.matcap = this.canvasTexture;
     this.material.needsUpdate = true;
 
     this.skyboxMaterial.uniforms.source.value = this.canvasTexture;
     this.skyboxMaterial.needsUpdate = true;
-    
+
     this.forceRender = true;
 }
 

@@ -12,13 +12,13 @@ The main objective of this project is to have a free, fast and (relatively) simp
  - Drag and drop any model you want to specifically test the matcap on, obj, prwm and self-contained gltf/glb files are supported.
  - Press H to hide the GUI.
  - Press X to expand / close all the controls.
- - The output of the tool is currently limited to 512x512 png files.
+ - The output follows the longest edge of the loaded matcap (square output, capped at 1024x1024); the preview and the downloaded PNG share that resolution.
 
 ## Technical notes
 
 The view of the 3D model is implemented with Three.js.
 
-The matcap processing is done in vanilla WebGL2 in two passes. The intermediate render between the two passes is encoded as a 512x512 RGBA32F texture.
+The matcap processing is done in vanilla WebGL2 in two passes. The intermediate render between the two passes is encoded as an RGBA32F square texture sized to the current output resolution (longest edge of the source image, capped at 1024), and is recreated and disposed whenever that size changes.
 
 ## How to report an issue ?
 

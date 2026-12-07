@@ -106,8 +106,17 @@ function init () {
                 previousState = newState;
 
                 if (matcapUpdateRequested) {
-                    matcapProcess(context, { input: texture }, { output: { width: 512, height: 512 }}, options);
-                    viewer.updateTexture(context.working.canvas, options.filtered, options.anisotropy);
+                    // The output is a square whose side follows the current
+                    // input's longest edge (capped at 1024). The very same
+                    // size drives the processing targets, the working canvas
+                    // (preview source) and the PNG download, so all three
+                    // stay consistent.
+                    if (texture !== null) {
+                        const outputSize = matcapProcess.getOutputSize(texture.width, texture.height);
+
+                        matcapProcess(context, { input: texture }, { output: { width: outputSize, height: outputSize }}, options);
+                        viewer.updateTexture(context.working.canvas, options.filtered, options.anisotropy);
+                    }
                 }
 
                 if (viewerUpdateRequested) {

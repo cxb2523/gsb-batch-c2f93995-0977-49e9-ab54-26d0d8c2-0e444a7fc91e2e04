@@ -1,8 +1,32 @@
 "use strict";
 
+// Programs are expensive to build and independent of the render resolution,
+// so they stay cached as module level singletons.
 let matcapProgram = null;
 let angularBlurProgram = null;
-let workingTexture = null;
+
+// The intermediate RGBA32F target between the two passes. Unlike the programs
+// it is resolution dependent: it is always allocated for the current output
+// size and recreated (the old texture AND framebuffer are disposed) whenever
+// that size changes. It is never reused at a stale size.
+let intermediateTexture = null;
+
+// Square output side limit. The output follows the longest edge of the
+// current input image so arbitrary (including non square) sources produce a
+// square matcap without exceeding this budget.
+const MAX_OUTPUT_SIZE = 1024;
+
+/**
+ * Compute the square output resolution for an input image.
+ *
+ * @param {number} width  input width in pixels
+ * @param {number} height input height in pixels
+ * @returns {number} square output side in pixels
+ */
+function getOutputSize (width, height) {
+    const longEdge = Math.max(width || 0, height || 0);
+    return Math.max(1, Math.min(MAX_OUTPUT_SIZE, Math.floor(longEdge)));
+}
 
 /**
  *
@@ -468,20 +492,39 @@ function getAngularBlurProgram (context) {
 }
 
 /**
- * 
- * @param context
- * @param {WorkingTexture} context 
+ * Retrieve the intermediate render target for the given square size.
+ *
+ * The target is cached for the current size only. When the requested size
+ * differs (input replaced by an image with another long edge, or a size
+ * change), the previous texture and its framebuffer are released through
+ * WorkingTexture.dispose() before a new target is created, so a switch can
+ * never keep an old sized intermediate alive.
+ *
+ * @param {Context} context
+ * @param {int} width
+ * @param {int} height
+ * @returns {WorkingTexture}
  */
-function getWorkingTexture (context) {
-    if (workingTexture === null) {
-        workingTexture = context.createTexture(512, 512, false);
+function getIntermediateTexture (context, width, height) {
+    if (intermediateTexture === null || intermediateTexture.width !== width || intermediateTexture.height !== height) {
+        if (intermediateTexture !== null) {
+            intermediateTexture.dispose();
+        }
+
+        intermediateTexture = context.createTexture(width, height, false);
     }
 
-    return workingTexture;
+    return intermediateTexture;
 }
 
 function matcapProcess (context, inputs, outputs, parameters) {
-    const intermediateTexture = getWorkingTexture(context);
+    const output = outputs.output || {};
+    const outputWidth = output.width;
+    const outputHeight = output.height;
+
+    // Both passes render at the output square resolution; the intermediate
+    // target has to match it so resolution uniforms and viewports agree.
+    const intermediateTexture = getIntermediateTexture(context, outputWidth, outputHeight);
 
     getMatcapProgram(context).execute({
         source: inputs.input,
@@ -545,5 +588,10 @@ function matcapProcess (context, inputs, outputs, parameters) {
         backgroundColorRatio: parameters.backgroundColorRatio,
     }, outputs.output);
 }
+
+// Expose the sizing rule so the caller (index.js) and any verification code
+// derive the same square output size as the processing chain.
+matcapProcess.getOutputSize = getOutputSize;
+matcapProcess.MAX_OUTPUT_SIZE = MAX_OUTPUT_SIZE;
 
 module.exports = matcapProcess;
