@@ -4,6 +4,8 @@ import type { PackedSection } from './pack.ts';
 import { SPLQ_FLAG_P16, SPLQ_FLAG_SN, SPLQ_HDR, splqSnWords, type SplqFrame } from './splq.ts';
 import type { XREye } from './xr.ts';
 import { gradeGain, type Grade } from './recolor.ts';
+import { SortReuseCache } from './sortcache.ts';
+import { MemLedger } from './memledger.ts';
 
 // Near plane (camera space z): splats closer than this are culled, like gsplat's near_plane. Scene-dependent (N3DV
 // trains/evaluates with near = 0.9 x LLFF near ~ 8; the manifest scene key `near` sets it), default as in gsplat.
@@ -22,6 +24,8 @@ export interface GpuSection {
   ps: PackedSection; hdr: GPUBuffer; knots: GPUBuffer; sn: GPUBuffer; snq: GPUBuffer; bytes: number;
   /** writes still to issue; null once the section is fully on the GPU */
   pending: PendingWrite[] | null;
+  /** bumped on every (re)upload so a stale depth order can never survive a data rewrite */
+  writeVer: number;
   bgs?: { ver: number; eval: GPUBindGroup; proj: GPUBindGroup; raster: GPUBindGroup };
 }
 
@@ -29,6 +33,8 @@ export interface GpuSection {
 export interface GpuQFrame {
   q: true; n: number; cap: number; hdr: GPUBuffer; data: GPUBuffer; bytes: number;
   p16: GPUBuffer | null; sn: GPUBuffer | null; snq: GPUBuffer | null; flags: number;   // optional blocks
+  /** bumped every time the slot is filled with a new frame (uploadQ) */
+  writeVer: number;
   bgs?: { ver: number; eval: GPUBindGroup; proj: GPUBindGroup; raster: GPUBindGroup };
 }
 export type GpuSource = GpuSection | GpuQFrame;
@@ -45,7 +51,9 @@ function nextPow2(n: number) { let p = 512; while (p < n) p *= 2; return p; }
 export class Renderer {
   device: GPUDevice;
   format: GPUTextureFormat;
-  bytes = new Map<string, number>();     // live GPU allocations by name
+  private ledger = new MemLedger();
+  /** live GPU buffer allocations by name (textures are added separately in {@link gpuBytes}); read-only view. */
+  get bytes(): Map<string, number> { return new Map(Object.entries(this.ledger.bytesByName())); }
   peakBytes = 0;
   private evalPipe: GPUComputePipeline; private evalqPipe: GPUComputePipeline; private projPipe: GPUComputePipeline;
   private dummySn: GPUBuffer; private dummySnq: GPUBuffer;
@@ -64,15 +72,14 @@ export class Renderer {
   /** P40 (Quest): sort only every `sortEvery`-th frame of the same section; frames in between reuse the last order
    *  (the order of slowly moving splats barely changes between 72 Hz frames). 1 = sort every frame (default). */
   sortEvery = 1;
-  private sortAge = 0; private sortSrc: GpuSource | null = null; private sortN = -1;
-  private reuseOrder(g: GpuSource): boolean {
-    const n = isQ(g) ? g.n : g.ps.n;
-    if (this.sortEvery > 1 && this.sortSrc === g && this.sortN === n && this.sortAge < this.sortEvery - 1) {
-      this.sortAge++;
-      return true;
-    }
-    this.sortSrc = g; this.sortN = n; this.sortAge = 0;
-    return false;
+  private sortCache: SortReuseCache = new SortReuseCache(this.sortEvery);
+  /** Whether the depth order for this request can be reused. Reuse additionally requires the same source, splat
+   *  count, camera (view + intrinsics), and an unchanged source write version; streaming (pending) and released
+   *  sources always re-sort. In stereo XR the decision is made against the first eye: an eye-camera change forces a
+   *  fresh shared sort, while a stationary head keeps the sortEvery cadence (the second eye reuses the shared order). */
+  private reuseOrder(g: GpuSource, cam: Camera): boolean {
+    this.sortCache.sortEvery = this.sortEvery;
+    return this.sortCache.decide({ src: g, n: isQ(g) ? g.n : g.ps.n, cam });
   }
   private evalScratch = new ArrayBuffer(16);
   private evalF = new Float32Array(this.evalScratch); private evalI = new Uint32Array(this.evalScratch);
@@ -202,17 +209,17 @@ export class Renderer {
 
   private buf(name: string, size: number, usage: number): GPUBuffer {
     const b = this.device.createBuffer({ size: Math.max(16, Math.ceil(size / 4) * 4), usage, label: name });
-    this.bytes.set(name, (this.bytes.get(name) ?? 0) + b.size);
+    this.ledger.alloc(name, b);
     this.peakBytes = Math.max(this.peakBytes, this.gpuBytes());
     return b;
   }
   private free(name: string, b: GPUBuffer) {
-    this.bytes.set(name, (this.bytes.get(name) ?? 0) - b.size);
+    void name;                              // the ledger remembers each buffer's name
+    this.ledger.free(b);
     b.destroy();
   }
   gpuBytes(): number {
-    let s = 0;
-    for (const v of this.bytes.values()) s += v;
+    let s = this.ledger.bytes();
     if (this.target) s += this.targetSize[0] * this.targetSize[1] * 8;
     for (const t of this.xrTargets) s += t.width * t.height * 8;
     return s;
@@ -227,7 +234,8 @@ export class Renderer {
       return b;
     };
     const snq = new Float32Array(90); snq.set(ps.snOffset, 0); snq.set(ps.snScale, 45);
-    const g: GpuSection = { ps, hdr: mk('hdr', ps.hdr), knots: mk('knots', ps.knots), sn: mk('sn', ps.sn), snq: mk('snq', snq), bytes: 0, pending };
+    const g: GpuSection = { ps, hdr: mk('hdr', ps.hdr), knots: mk('knots', ps.knots), sn: mk('sn', ps.sn), snq: mk('snq', snq),
+      bytes: 0, pending, writeVer: 1 };
     g.bytes = g.hdr.size + g.knots.size + g.sn.size + g.snq.size;
     this.ensureCapacity(ps.n);
     return g;
@@ -244,10 +252,14 @@ export class Renderer {
       budget -= len;
       if (w.done >= w.data.byteLength) g.pending.shift();
     }
-    if (g.pending && !g.pending.length) g.pending = null;
+    if (g.pending && !g.pending.length) {
+      g.pending = null;
+      g.writeVer++;                           // the last bytes just landed: any older order is stale
+    }
   }
 
   release(g: GpuSource) {
+    this.sortCache.invalidate(g);            // a destroyed source can never supply a reusable order
     if (isQ(g)) {
       this.free('q_hdr', g.hdr); this.free('q_data', g.data);
       if (g.p16) this.free('q_p16', g.p16);
@@ -266,10 +278,11 @@ export class Renderer {
       const cap = Math.ceil(fr.n * 1.05) + 256;
       slot = { q: true, n: fr.n, cap, hdr: this.buf('q_hdr', SPLQ_HDR, GPUBufferUsage.UNIFORM | CD), data: this.buf('q_data', cap * 16, ST | CD),
         p16: fr.p16 ? this.buf('q_p16', cap * 8, ST | CD) : null, sn: fr.sn ? this.buf('q_sn', cap * 48, ST | CD) : null,
-        snq: fr.sn ? this.buf('q_snq', 360, ST | CD) : null, flags: opt, bytes: 0 };
+        snq: fr.sn ? this.buf('q_snq', 360, ST | CD) : null, flags: opt, bytes: 0, writeVer: 0 };
       slot.bytes = slot.hdr.size + slot.data.size + (slot.p16?.size ?? 0) + (slot.sn?.size ?? 0) + (slot.snq?.size ?? 0);
     }
     slot.n = fr.n;
+    slot.writeVer++;                             // every fill rewrites the geometry; the next frame must re-sort
     this.device.queue.writeBuffer(slot.hdr, 0, fr.header.buffer, fr.header.byteOffset, SPLQ_HDR);
     this.device.queue.writeBuffer(slot.data, 0, fr.data.buffer, fr.data.byteOffset, fr.n * 16);
     if (fr.p16 && slot.p16) this.device.queue.writeBuffer(slot.p16, 0, fr.p16.buffer, fr.p16.byteOffset, fr.n * 8);
@@ -356,7 +369,7 @@ export class Renderer {
     const ts = opts.timing && this.ts && !this.ts.busy[this.ts.next] ? this.ts : null;
     const enc = dev.createCommandEncoder();
     this.record(enc, g, t, cam, out ? { kind: 'canvas', texture: out, diff: opts.diff ?? null } : null, true, ts, null,
-      this.reuseOrder(g) ? 2 : 0);
+      this.reuseOrder(g, cam) ? 2 : 0);
     let slot = -1;
     if (ts) {
       slot = ts.next; ts.next = (ts.next + 1) % ts.read.length; ts.busy[slot] = true;
@@ -388,8 +401,11 @@ export class Renderer {
 
   /** Both eyes of one immersive frame. Eval runs on the first eye; each eye is its own submit so its camera uniform is visible to that submit only. */
   frameEyes(g: GpuSource, t: number, eyes: XREye[]): void {
+    if (!eyes.length) return;
     const shared = eyes.length > 1;
-    const reuse = this.reuseOrder(g);
+    // Both eyes share one depth order (see order 1/2 below). The reuse decision runs once against the first eye's
+    // camera: identical state keeps the sortEvery cadence, any camera/data change forces a fresh shared sort.
+    const reuse = this.reuseOrder(g, eyes[0].cam);
     eyes.forEach((eye, i) => {
       const target = this.xrTarget(i, eye.cam.width, eye.cam.height);
       const enc = this.device.createCommandEncoder();
