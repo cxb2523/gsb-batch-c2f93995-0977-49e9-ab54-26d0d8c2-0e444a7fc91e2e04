@@ -6,7 +6,9 @@
   "scripts": {
     "dev": "vite",
     "build": "vite build",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "test": "node --test test/createFieldSwitch.test.mjs",
+    "acceptance": "node acceptance/server.mjs 5201"
   },
   "devDependencies": {
     "vite": "^4.3.9"

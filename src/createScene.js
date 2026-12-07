@@ -2,6 +2,7 @@ import ViewMatrix from './viewMatrix';
 import createFPSControls from './createFPSControls';
 import createSegmentedLines from './createSegmentedLines';
 import createVectorFieldCalculator from './createVectorFieldCalculator';
+import createFieldSwitch from './createFieldSwitch';
 import sharedState from './sharedState';
 import createGuide from './createGuide';
 import createKeyMap from './createKeyMap';
@@ -21,6 +22,7 @@ export default async function createScene(canvas) {
   await initWebGPU();
 
   let customEmitters = new Map();
+  let committedField = sharedState.field;
   const LINE_COUNT = 2000;
   const POINT_DIMENSIONS = 4;
   const SEGMENTS_PER_LINE = 100;
@@ -48,17 +50,15 @@ export default async function createScene(canvas) {
   window.addEmitter = addEmitter;
   createKeyMap(input);
 
-  return {
-    viewMatrix: drawContext.view,
-    updateField
-  }
-
   function addEmitter(emitterDef, id) {
     let emitterId = emitterDef.id ?? id ?? 'emitter-' + (Math.round(Math.random()*1000)).toString(36);
-    let field = emitterDef.field;
+    // Custom emitters fall back to the *committed* field (not the text currently
+    // sitting in the editor), so a successful main-field switch is reflected in
+    // emitters created afterwards.
+    let field = emitterDef.field ?? committedField;
     let lineCount = emitterDef.lineCount || 420;
     let segmentCount = emitterDef.segmentCount || 100;
-    
+
     let initialPositions = emitterDef.initialPositions;
     let color = emitterDef.color || sharedState.rgba;
     if (!initialPositions) {
@@ -70,12 +70,14 @@ export default async function createScene(canvas) {
       for (let i = 0; i < initialPositions.length; i++) {
         initialPositions[i] = startPoint[i % 4] + Math.random() * 2 - 1;
       }
-    } 
+    }
 
     let emitterLines = createSegmentedLines(drawContext, lineCount, segmentCount, initialPositions, color);
     let emitterCalculator = createVectorFieldCalculator(drawContext, emitterLines, field);
+    let isRemoved = false;
     let emitter = {
       emitterId,
+      getField() { return field; },
       calculate(encoder) {
         emitterCalculator.updatePositions(encoder);
       },
@@ -83,19 +85,57 @@ export default async function createScene(canvas) {
         emitterLines.draw(pass);
       },
       remove() {
+        if (isRemoved) return; // removing twice must be a no-op
+        isRemoved = true;
         emitterLines.dispose();
-        customEmitters.delete(emitterId);
+        if (customEmitters.get(emitterId) === emitter) {
+          customEmitters.delete(emitterId);
+        }
       }
     }
     customEmitters.set(emitterId, emitter);
     return emitter;
   }
 
-  function updateField(newField, done) {
-    lastVisibleIndex = 0;
-    fieldLines.setVisibleCount(0);
-    vectorFieldCalculator.setNewField(newField, done);
-  }
+  /**
+   * Atomically switches the main vector field.
+   *
+   * The visible lines are left untouched while the new shader compiles. Only
+   * after the shader compiled *and* the compute pipeline was created do we
+   * commit the pipeline and reset the lines. On failure the previous pipeline,
+   * lines and colors stay exactly as they were, and the error is reported
+   * through `done`.
+   *
+   * `updateField` is created by `createFieldSwitch`, which discards results
+   * (success or failure) that belong to a save superseded by a newer one.
+   */
+  const updateField = createFieldSwitch({
+    compileField: (newField) => vectorFieldCalculator.compileField(newField),
+    commitPipeline: (newPipeline) => vectorFieldCalculator.commitPipeline(newPipeline),
+    resetLines: () => {
+      lastVisibleIndex = 0;
+      fieldLines.setVisibleCount(0);
+    },
+    onCommitted: (newField) => {
+      committedField = newField;
+    },
+  });
+
+  return {
+    viewMatrix: drawContext.view,
+    updateField,
+    addEmitter,
+    // Emits a line at the given coordinate (same path as a left-click). Exposed
+    // so hosts/automated checks can seed visible lines deterministically.
+    emitLine: onAddLine,
+    // Exposed for automated acceptance checks and for hosts that want to
+    // inspect the shipped state without diving into internals.
+    getCommittedField: () => committedField,
+    getEmitter: (emitterId) => customEmitters.get(emitterId) || null,
+    getEmitterCount: () => customEmitters.size,
+    getVisibleLineCount: () => fieldLines.getVisibleCount(),
+    getDevice: () => drawContext.device,
+  };
 
   function drawFrame() {
     requestAnimationFrame(drawFrame);
@@ -181,7 +221,13 @@ export default async function createScene(canvas) {
     const format = navigator.gpu.getPreferredCanvasFormat();
 
     const context = canvas.getContext('webgpu');
-    context.configure({ device, format });
+    // COPY_SRC lets hosts read back the rendered frame (e.g. screenshots or
+    // automated visual checks); RENDER_ATTACHMENT is required for drawing.
+    context.configure({
+      device,
+      format,
+      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC,
+    });
 
     const mvpTypedArray = drawContext.view.modelViewProjection;
     const mvpUniform = device.createBuffer({

@@ -1,6 +1,7 @@
 import './style.css'
 import createHud from './src/createHud';
 import createScene from './src/createScene.js';
+import createFieldSaver from './src/createFieldSaver';
 import sharedState from './src/sharedState';
 
 let currentScene = null;
@@ -17,6 +18,16 @@ createScene(document.querySelector('#scene')).then(scene => {
 const editorPanel = document.querySelector('.field-editor-panel');
 const editorContainer = document.querySelector('.field-editor');
 const showEditor = document.querySelector('.open-editor');
+const errorsElement = document.querySelector('.field-errors');
+
+// `updateField` is atomic: it only commits when compilation and pipeline
+// creation succeed, and it ignores results of saves superseded by a newer one,
+// so stale errors can never overwrite the latest state.
+const saveField = createFieldSaver({
+  getScene: () => currentScene,
+  errorsElement,
+  onSuccess: (field) => { sharedState.field = field; },
+});
 
 import('monaco-editor').then(monaco => {
   editorPanel.classList.remove('hidden');
@@ -43,16 +54,7 @@ import('monaco-editor').then(monaco => {
   });
 
   editorPanel.querySelector('button.save').addEventListener('click', (e) => {
-    let field = editor.getValue();
-    document.querySelector('.field-errors').textContent = '';
-
-    currentScene?.updateField(field, (errors) => {
-      if (errors) {
-        document.querySelector('.field-errors').textContent = errors;
-        return;
-      }
-      sharedState.field = field;
-    });
+    saveField(editor.getValue());
   });
 
   editorPanel.querySelector('button.close').addEventListener('click', (e) => {

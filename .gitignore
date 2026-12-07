@@ -22,3 +22,6 @@ dist-ssr
 *.njsproj
 *.sln
 *.sw?
+
+# Acceptance harness transient output
+acceptance/last-report.json

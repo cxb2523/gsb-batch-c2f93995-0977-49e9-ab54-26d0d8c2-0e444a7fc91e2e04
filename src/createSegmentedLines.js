@@ -239,6 +239,7 @@ fn fragmentMain(input: VertexOutput) -> @location(0) vec4f {
         dispose() {
             lineCoordinates.destroy();
             lineLifeCycleStorage.destroy();
+            vertexBuffer.destroy();
         }
     }
 

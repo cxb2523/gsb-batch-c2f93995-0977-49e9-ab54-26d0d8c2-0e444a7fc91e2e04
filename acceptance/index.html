@@ -1,0 +1,21 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <title>Acceptance harness</title>
+  </head>
+  <body>
+    <canvas id="scene"></canvas>
+    <div class="field-editor-panel hidden">
+      <div class="field-errors"></div>
+      <div class="field-editor"></div>
+      <div class="controls">
+        <button class="save">Jump</button>
+        <button class="close">Hide editor</button>
+      </div>
+    </div>
+    <button class="open-editor">Jump to a new Space</button>
+    <pre id="results">pending</pre>
+    <script type="module" src="/acceptance/run.js"></script>
+  </body>
+</html>
