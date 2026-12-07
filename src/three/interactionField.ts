@@ -79,6 +79,20 @@ export interface InteractionField {
   readonly gridColumns: number;
   readonly gridRows: number;
   readonly activeInteractorCount: number;
+  /**
+   * Number of attached interactive layers. With zero consumers the CPU grid is
+   * still evaluated every update, but the deformation texture is not uploaded:
+   * a distant-only field should not pay for a GPU upload nothing reads.
+   */
+  readonly consumerCount: number;
+  /**
+   * Registers an interactive consumer. Every update while at least one consumer
+   * is attached marks the deformation texture for upload. Attaching bumps the
+   * texture version immediately, so a layer switched on mid-run binds the grid
+   * evaluated for the current frame instead of a stale upload from an earlier
+   * frame. The returned release callback is idempotent.
+   */
+  retain(): () => void;
   update(dt: number, bodies: readonly GrassInteractor[]): void;
   reset(): void;
   dispose(): void;
@@ -158,6 +172,7 @@ export function createInteractionField(
   const lastObservedZ = new Float64Array(config.maxBodies);
   let elapsed = 0;
   let count = 0;
+  let consumerCount = 0;
 
   function clearDeformation(): void {
     accumulation.fill(0);
@@ -266,7 +281,25 @@ export function createInteractionField(
     presentSlots.fill(0);
     clearDeformation();
     interactors.needsUpdate = true;
+    // A reset must reach the GPU only if somebody samples the grid. Without a
+    // consumer the CPU arrays above are the source of truth and the next
+    // attach uploads them on demand.
+    if (consumerCount > 0) deformation.needsUpdate = true;
+  }
+
+  function retain(): () => void {
+    consumerCount++;
+    // Upload whatever the CPU grid currently holds, so a layer attached mid-run
+    // shows this frame's deformation instead of a stale upload from before it
+    // existed. Force the version bump rather than relying on the last update,
+    // which may not have flagged the texture while it had no consumers.
     deformation.needsUpdate = true;
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      consumerCount = Math.max(0, consumerCount - 1);
+    };
   }
 
   reset();
@@ -280,6 +313,10 @@ export function createInteractionField(
     get activeInteractorCount(): number {
       return count;
     },
+    get consumerCount(): number {
+      return consumerCount;
+    },
+    retain,
     update(dt, bodies): void {
       elapsed += Math.max(0, dt);
       presentSlots.fill(0);
@@ -379,7 +416,10 @@ export function createInteractionField(
       }
       finalizeDeformation();
       interactors.needsUpdate = true;
-      deformation.needsUpdate = true;
+      // Only consumers that sample the deformation grid justify an upload.
+      // interactors is a diagnostics texture outside this contract and stays
+      // fresh for debug tooling regardless of attach state.
+      if (consumerCount > 0) deformation.needsUpdate = true;
     },
     reset,
     dispose(): void {

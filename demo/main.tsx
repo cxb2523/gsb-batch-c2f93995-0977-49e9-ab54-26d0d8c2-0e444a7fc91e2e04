@@ -22,7 +22,9 @@ import {
   FIELD_GRASS_PRESET,
   groupFromManifest,
   STORYBOOK_GRASS_PRESET,
+  SURROUND_TUFT,
   type GrassManifest,
+  type GrassTierOptions,
   type InteractionField,
   type GrassPreset,
 } from '../src/index';
@@ -613,6 +615,19 @@ function PerformanceBadge() {
   return <output className="fps-badge" aria-label={label}>{fps === null ? '— FPS' : `${fps} FPS`}</output>;
 }
 
+// Near/far split, in decoded record counts. The far tier draws a smaller prefix
+// of the same shuffled records and never samples the deformation field, so it
+// costs no interaction texture work while its silhouette still lines up with
+// the interactive tier. The option objects live at module scope so the R3F
+// adapter's memo dependencies stay referentially stable across renders.
+const FIELD_FAR: GrassTierOptions = { shape: SURROUND_TUFT, count: 9_000, name: 'field-grass-far' };
+const ISLAND_FAR: GrassTierOptions = { shape: SURROUND_TUFT, count: 6_000, name: 'island-grass-far' };
+const SAMURAI_FAR: GrassTierOptions = {
+  shape: SURROUND_TUFT,
+  count: 8_000,
+  name: 'emerald-dawn-grass-far',
+};
+
 function Meadow({
   intent,
   cameraActions,
@@ -647,7 +662,12 @@ function Meadow({
         <planeGeometry args={[66, 66, 1, 1]} />
         <meshStandardMaterial color={look.ground} roughness={1} />
       </mesh>
-      <GrassLayer buffers={buffers} interaction={interaction} preset={look.preset} />
+      <GrassLayer
+        buffers={buffers}
+        interaction={interaction}
+        preset={look.preset}
+        far={FIELD_FAR}
+      />
       <CapsuleController field={interaction} intent={intent} />
       <OrbitCamera actions={cameraActions} scene="field" />
     </>
@@ -687,7 +707,12 @@ function IslandMeadow({
       <hemisphereLight args={['#e7f1e8', '#53604d', 1.45]} />
       <directionalLight position={[-18, 24, 16]} intensity={2.55} color="#f4d7a0" />
       <IslandTerrainView field={terrain} />
-      <GrassLayer buffers={islandBuffers} interaction={interaction} preset={look.preset} />
+      <GrassLayer
+        buffers={islandBuffers}
+        interaction={interaction}
+        preset={look.preset}
+        far={ISLAND_FAR}
+      />
       <CapsuleController field={interaction} intent={intent} terrain={terrain} />
       <OrbitCamera actions={cameraActions} scene="island" />
     </>
@@ -767,6 +792,7 @@ function SamuraiMeadow({
         preset={preset}
         sunDirection={EMERALD_MOON_DIRECTION}
         name="emerald-dawn-grass"
+        far={SAMURAI_FAR}
       />
       <BlossomTree field={terrain} />
       <StoneMarkers field={terrain} />

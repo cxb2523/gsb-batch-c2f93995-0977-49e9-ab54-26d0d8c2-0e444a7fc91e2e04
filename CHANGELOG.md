@@ -1,5 +1,19 @@
 # Three.js Field Grass changelog
 
+## Unreleased
+
+- `createGrassLayer` can build a near tier and a far tier from one decoded
+  record set. The far tier draws a shuffled prefix, shares the tuft attribute,
+  palette, style, and wind phase, and never samples the deformation texture; an
+  interaction passed for it is ignored rather than rejected.
+- Added per-tier `shape`, `count`, `interaction` accessors and
+  `grass.setInteraction(...)`, plus `interactionField.retain()` consumer gating.
+- The deformation texture is uploaded only while a tier consumes it, and a
+  tier attached mid-run uploads the current frame's grid immediately.
+- `dispose()` releases each tier's geometry and each unique material once, and
+  never disposes the decoded attributes shared with the caller's buffers.
+- The demo's three scenes now render near and far tiers from the same scatter.
+
 ## 0.1.0 - 2026-08-24
 
 - Extracted deterministic grass scatter, TSL material, tuft geometry, and body wake.

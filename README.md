@@ -114,6 +114,42 @@ grass.dispose();
 interaction.dispose();
 ```
 
+### Layered near and far grass
+
+One call can build two tiers over the same decoded records: a near tier that
+samples the deformation field, and a far tier that only reads wind. Both share
+the per-tuft attribute, palette, style, and wind phase, so the silhouette lines
+up with no seam.
+
+```ts
+const grass = createGrassLayer(buffers, {
+  interaction,
+  far: { shape: SURROUND_TUFT, count: 6_000 },
+});
+scene.add(grass.near);
+scene.add(grass.far!);
+```
+
+A far tier ignores an interaction field passed to it. Its instance count takes a
+prefix of the already-shuffled records, which stays spatially uniform. Each tier
+has its own geometry; materials are created per effective interaction graph and
+disposed exactly once, and the decoded attributes are never disposed by a layer
+because another layer may share them.
+
+A tier can be switched at runtime; attaching it to a field uploads the current
+deformation grid immediately, so the first frame after the switch already
+carries that frame's dents:
+
+```ts
+grass.setInteraction('far', interaction); // far tier now samples the field
+grass.setInteraction('far', null);       // back to wind only
+```
+
+While no tier is attached, the field keeps evaluating its CPU grid but skips the
+deformation texture upload. `grass.near.samplesDeformation` and
+`grass.far?.samplesDeformation` report each tier's wiring directly (`false` for
+a wind-only far tier).
+
 ## React Three Fiber adapter
 
 ```tsx
@@ -190,6 +226,11 @@ are included here.
   never hands a blade between separate hidden and visible wind states.
 - Every active footprint and wake sample contributes before the field is capped
   and bilinearly filtered. There is no ranked-record promotion late in recovery.
+- A near/far pair is one decoded record set: the far tier draws a shuffled
+  prefix, shares the tuft attribute, palette, style, and wind phase, and never
+  reads the deformation texture even when handed a field.
+- The deformation texture is uploaded only while at least one tier samples it;
+  reattaching a tier bumps the texture version so its first frame is current.
 - Footprints bend along each interactor's stable heading with a restrained
   footprint fan, then each blade applies a stable angular bias. The result mixes
   forward, side, and occasional backward folds without flipping during a pass.

@@ -87,6 +87,16 @@ describe('material boundary', () => {
     expect(source).toContain('inputs.style ?? DEFAULT_GRASS_STYLE');
   });
 
+  it('keeps the deformation sample gated behind one interaction branch', () => {
+    const field = readFileSync(new URL('../src/three/interactionField.ts', import.meta.url), 'utf8');
+    // The deformation sample is promoted from textures only when an
+    // interaction graph exists; a far tier is built with a null field, so its
+    // material never compiles that node. Uploads are gated by consumer count.
+    expect(source).toContain('if (inputs.interaction) {');
+    expect(source).not.toContain('inputs.interaction ===');
+    expect(field).toContain('if (consumerCount > 0) deformation.needsUpdate = true;');
+  });
+
   it('settles the wake monotonically with no end-of-life snap', () => {
     const samples = Array.from({ length: 101 }, (_, index) => wakeRecoveryResponse(index * 0.009, 0.9));
     expect(samples[0]).toBe(1);
