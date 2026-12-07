@@ -42,6 +42,25 @@ The WebGL entry files is located in `/src/webgl/index.ts`. It initializes a basi
 
 All materials are located in `/src/webgl/materials`. All the pre-existing materials are `THREE.NodeMaterial` instances to take advantage of their node architecture, but feel free to use a regular `THREE.Material` instance if you prefer.
 
+## Material switching (keys 1 / 2 / 3)
+
+The spinning cube can switch between the three module-level material singletons without rebuilding the mesh or its geometry:
+
+- `1` — `ScaleMaterial` (UV-driven color + the shared `scale` uniform used by the Inspector slider)
+- `2` — `NormalMaterial` (also shared by the floor and the physics sphere)
+- `3` — `MatcapMaterial` (also shared by the Suzanne GLB model; its `/m.png` matcap is loaded asynchronously)
+
+The current material name is shown in the top-right HUD (`#material-name`, with clickable key chips). The logic lives in [`src/webgl/modules/MaterialSwitch.ts`](src/webgl/modules/MaterialSwitch.ts).
+
+Queueing and coalescing: if `3` is pressed before the Matcap texture has finished loading, the request is queued as a single "latest selection" slot — rapid key presses overwrite it, so only the last choice is applied when the texture arrives. A late Matcap callback can therefore never override a newer `1`/`2` choice. Switching only reassigns `cube.material`; the shared singleton materials (and the shared texture) are never disposed by the switcher, and no per-switch GPU resources are created.
+
+Verification hooks (used by the automated checks):
+
+- Open `http://localhost:5173/?matcapDelay=10000` to delay Matcap readiness by 10s and reproduce the queue/race by pressing `2` then `3` quickly.
+- In the browser console, `window.__materialSwitch.getState()` returns `{ requested, applied, matcapReady, pending, meshUuid, geometryUuid, materialUuid, disposeLog }`, and `window.__materialSwitch.select('matcap' | 'normal' | 'scale')` triggers a switch programmatically.
+
+The four-quadrant debug composite (color / depth / normal / velocity) in `createPostProcessing()` is untouched; the render loop re-renders the MRT targets every frame and the switcher additionally forces one immediate render after applying a material.
+
 ## Components
 
 All meshes have assigned multiple three-start components, which are located in `/src/webgl/behaviors`.
@@ -57,6 +76,8 @@ Such modules are:
 - `OrbitControlsModule`: adds orbit controls to the camera
 - `PhysicsModule`: adds physics to the scene
 - `InspectorModule`: adds a GUI to the scene
+- `InputModule`: tracks pressed keys
+- `MaterialSwitchModule`: keyboard material switching (1/2/3) with the top-right HUD and Matcap load queueing
 
 When creating a new module remember to add it to the `ThreeStartRegister` interface in `/src/types.d.ts`.
 

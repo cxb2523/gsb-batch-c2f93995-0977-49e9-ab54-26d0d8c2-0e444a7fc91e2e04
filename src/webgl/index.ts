@@ -24,6 +24,7 @@ import { OrbitControlsModule } from './modules/OrbitControls'
 import { PhysicsModule } from './modules/Physics'
 import { InspectorModule } from './modules/Inspector'
 import { InputModule } from './modules/Input'
+import { MaterialSwitchModule } from './modules/MaterialSwitch'
 
 import { NormalMaterial } from './materials/normal'
 import { MatcapMaterial } from './materials/matcap'
@@ -50,6 +51,7 @@ starter.addModules({
   physics: new PhysicsModule(true),
   inspector: new InspectorModule(),
   input: new InputModule(),
+  materialSwitch: new MaterialSwitchModule(),
 })
 
 const { scene, renderer, camera, modules, scenePass, renderPipeline } = starter.ctx
@@ -65,7 +67,30 @@ await renderer.init()
 
 modules.assetLoader.createKTX2Loader()
 
-await modules.assetLoader.loadTextures(['/diamond-07.png', '/m.png'], { colorSpace: THREE.SRGBColorSpace })
+// The Matcap texture is a shared async dependency of the MatcapMaterial
+// singleton (used by Suzanne and, after pressing 3, by the cube). Its
+// readiness promise is handed to the MaterialSwitch module so a Matcap key
+// press before the texture arrives is queued and flushed with the last
+// selection once the texture lands.
+//
+// `?matcapDelay=<ms>` is a small verification hook that delays resolution of
+// the readiness promise (the texture itself is still loaded normally) so the
+// queue/coalescing path can be exercised deterministically in a browser.
+const matcapDelayMs = Number(new URLSearchParams(window.location.search).get('matcapDelay') ?? 0)
+const matcapTextureReady: Promise<THREE.Texture> = modules.assetLoader
+  .loadTextures('/m.png', { colorSpace: THREE.SRGBColorSpace })
+  .then((texture) =>
+    matcapDelayMs > 0
+      ? new Promise<THREE.Texture>((resolve) => {
+          setTimeout(() => resolve(texture), matcapDelayMs)
+        })
+      : texture,
+  )
+
+// The diamond texture is not referenced by any material in this scene yet;
+// keep its load in flight but do not block scene construction on it.
+void modules.assetLoader.loadTextures('/diamond-07.png', { colorSpace: THREE.SRGBColorSpace })
+
 await modules.assetLoader.loadModels('/suzanne.glb')
 await modules.assetLoader.loadKTX('/2d_etc1s.ktx2', {
   flipY: false,
@@ -86,6 +111,10 @@ addComponent(cube, Spin, { axis: 'z', speed: 0.87 })
 addComponent(cube, TransformControl)
 cube.position.set(-1.5, 0.5, 0)
 scene.add(cube)
+
+// Keyboard material switching (1/2/3) with the top-right HUD. The cube mesh
+// and its geometry are created once; only `cube.material` references swap.
+modules.materialSwitch.bind(cube, matcapTextureReady)
 
 //
 // Floor
@@ -109,7 +138,8 @@ scene.add(floor)
 const suzanne = modules.assetLoader.getModel('suzanne')!.scene.getObjectByName('Suzanne') as THREE.Mesh
 suzanne.position.x = 1.5
 suzanne.geometry.scale(1.3, 1.3, 1.3)
-MatcapMaterial.matcap = modules.assetLoader.getTexture('m')!
+// MatcapMaterial.matcap is assigned by the MaterialSwitch module as soon as
+// /m.png finishes loading (it also recompiles the shared singleton then).
 suzanne.material = MatcapMaterial
 addComponent(suzanne, BodyConvexHull, {
   mass: 1,
