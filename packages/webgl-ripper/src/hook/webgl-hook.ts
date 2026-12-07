@@ -15,6 +15,11 @@ import type {
     VertexAttribute,
     TextureBinding,
 } from '../types';
+import {
+    extractSamplerUniformNames,
+    normalizeSamplerUniformName,
+    samplerUnitFromValue,
+} from '../capture/sampler-names';
 
 /* ---------- callback signatures ---------- */
 
@@ -70,6 +75,21 @@ export class WebGLHook {
 
     /* Uniform location → name mapping (proper tracking) */
     readonly uniformNames = new Map<WebGLUniformLocation, string>();
+    /* Which program each uniform location's name came from, so a name is never
+     * attributed to the wrong program. */
+    readonly uniformPrograms = new Map<WebGLUniformLocation, number>();
+
+    /* Per-program sampler unit table: programId → (texture unit → sampler uniform name).
+     * Updated by uniform1i on a sampler and invalidated when the program relinks. */
+    readonly samplerUnitsByProgram = new Map<number, Map<number, string>>();
+
+    /* Sampler uniform names declared by each program's shader sources (both
+     * stages), used to reject uniform1i calls that are not sampler bindings. */
+    readonly programSamplerNames = new Map<number, Set<string>>();
+
+    /* Last GLSL source seen per shader id and per attached stage. */
+    readonly shaderSources = new Map<number, string>();
+    readonly programShaderStages = new Map<number, { vsId: number; fsId: number }>();
 
     /* Current GL state tracking */
     currentProgram = 0;
@@ -277,6 +297,7 @@ export class WebGLHook {
                     return function (shader: WebGLShader, source: string) {
                         const id = self.shaderIds.get(shader) ?? 0;
                         const type = self.shaderTypes.get(id) ?? 0;
+                        if (id) self.shaderSources.set(id, source);
                         cb.onShaderSource(id, type, source);
                         return original.call(target, shader, source);
                     };
@@ -305,6 +326,13 @@ export class WebGLHook {
                         original.call(target, program);
                         const pid = self.programIds.get(program) ?? 0;
                         const [vsId, fsId] = self.programShaders.get(pid) ?? [0, 0];
+                        if (pid) {
+                            self.programShaderStages.set(pid, { vsId, fsId });
+                            // Relinking invalidates every previous uniform location
+                            // and sampler→unit binding for this program.
+                            self.invalidateProgram(pid);
+                            self.programSamplerNames.set(pid, self.collectSamplerNames(vsId, fsId));
+                        }
                         cb.onLinkProgram(pid, vsId, fsId);
                     };
                 }
@@ -324,6 +352,7 @@ export class WebGLHook {
                         if (loc) {
                             const pid = self.programIds.get(program) ?? 0;
                             self.uniformNames.set(loc, uniformName);
+                            self.uniformPrograms.set(loc, pid);
                             cb.onGetUniformLocation(pid, uniformName, loc);
                         }
                         return loc;
@@ -336,11 +365,33 @@ export class WebGLHook {
                         (original as Function).apply(target, args);
                         const loc = args[0] as WebGLUniformLocation | null;
                         if (!loc) return;
+                        // A location belongs to the program it was queried from;
+                        // use that program instead of whatever happens to be
+                        // current (names may come from several programs).
+                        const ownerProgram = self.uniformPrograms.get(loc) ?? self.currentProgram;
                         // Look up the real name from our tracked map
                         const uniformName = self.uniformNames.get(loc) ?? `unknown_${name}`;
                         const value = args.length === 2 ? args[1] : Array.from(args.slice(1));
-                        cb.onUniform(self.currentProgram, uniformName, name, value);
-                    };
+
+                        const consumerProgram = self.currentProgram || ownerProgram;
+                        cb.onUniform(consumerProgram, uniformName, name, value);
+
+                        // If this is a sampler binding, pin sampler → texture unit.
+                        // A location is only valid for the program it came from;
+                        // attributing the binding to the current program would
+                        // invent a mapping under a program the uniform1i call had
+                        // no effect on.
+                        if (name === 'uniform1i' || name === 'uniform1iv') {
+                            const unit = samplerUnitFromValue(value);
+                            if (unit !== null) {
+                                self.recordSamplerUnit(
+                                    ownerProgram || consumerProgram,
+                                    ownerProgram,
+                                    uniformName,
+                                    unit,
+                                );
+                            }
+                        }                    };
                 }
 
                 /* ---- VAO ops (WebGL2 only, skip for WebGL1) ---- */
@@ -430,15 +481,91 @@ export class WebGLHook {
     /*  Helpers                                                         */
     /* --------------------------------------------------------------- */
 
-    getActiveTextureBindings(): TextureBinding[] {
+    /**
+     * Record sampler→unit for a program. `ownerProgram` is where the uniform
+     * location was created (authoritative); `consumerProgram` is the program
+     * bound when uniform1i ran. The mapping is only accepted for a program
+     * whose linked sources actually declare that sampler, so uniform names
+     * originating from a different program can never create a bogus role.
+     */
+    recordSamplerUnit(
+        consumerProgram: number,
+        ownerProgram: number,
+        uniformName: string,
+        unit: number,
+    ): void {
+        const baseName = normalizeSamplerUniformName(uniformName);
+        if (!baseName) return;
+
+        const candidates = new Set<number>();
+        if (consumerProgram) candidates.add(consumerProgram);
+        if (ownerProgram) candidates.add(ownerProgram);
+
+        for (const pid of candidates) {
+            if (!this.programSamplerNames.get(pid)?.has(baseName)) continue;
+            let unitMap = this.samplerUnitsByProgram.get(pid);
+            if (!unitMap) {
+                unitMap = new Map<number, string>();
+                this.samplerUnitsByProgram.set(pid, unitMap);
+            }
+            // Last write wins: a rebound unit follows the most recent binding.
+            unitMap.set(unit, baseName);
+        }
+    }
+
+    /** Sampler uniform name bound to a texture unit for a program, or ''. */
+    getSamplerNameForUnit(programId: number, unit: number): string {
+        return this.samplerUnitsByProgram.get(programId)?.get(unit) ?? '';
+    }
+
+    /** Snapshot of a program's sampler-unit table (unit → sampler name). */
+    getSamplerUnitMap(programId: number): Map<number, string> {
+        return new Map(this.samplerUnitsByProgram.get(programId) ?? []);
+    }
+
+    private collectSamplerNames(vsId: number, fsId: number): Set<string> {
+        const names = new Set<string>();
+        for (const shaderId of [vsId, fsId]) {
+            const source = this.shaderSources.get(shaderId);
+            if (!source) continue;
+            for (const name of extractSamplerUniformNames(source)) names.add(name);
+        }
+        return names;
+    }
+
+    /** Clear uniform/sampler state for one program (called on relink). */
+    invalidateProgram(programId: number): void {
+        this.samplerUnitsByProgram.delete(programId);
+        for (const [loc, pid] of this.uniformPrograms) {
+            if (pid === programId) {
+                this.uniformNames.delete(loc);
+                this.uniformPrograms.delete(loc);
+            }
+        }
+    }
+
+    /**
+     * Texture bindings for the current draw call, annotated with the sampler
+     * uniform name that each texture unit is bound to for `programId`.
+     * Bindings whose sampler name is unknown keep an empty string.
+     */
+    getActiveTextureBindings(programId: number = this.currentProgram): TextureBinding[] {
+        const samplerUnits = this.samplerUnitsByProgram.get(programId);
         const bindings: TextureBinding[] = [];
         for (const [unit, targets] of this.textureBindings) {
             for (const [target, texId] of targets) {
                 if (texId > 0) {
-                    bindings.push({ unit, target, textureId: texId, samplerUniform: '' });
+                    bindings.push({
+                        unit,
+                        target,
+                        textureId: texId,
+                        samplerUniform: samplerUnits?.get(unit) ?? '',
+                    });
                 }
             }
         }
+        // Deterministic ordering keeps downstream role resolution stable.
+        bindings.sort((a, b) => a.unit - b.unit || a.target - b.target);
         return bindings;
     }
 
@@ -455,6 +582,11 @@ export class WebGLHook {
         this.shaderTypes.clear();
         this.programShaders.clear();
         this.uniformNames.clear();
+        this.uniformPrograms.clear();
+        this.samplerUnitsByProgram.clear();
+        this.programSamplerNames.clear();
+        this.shaderSources.clear();
+        this.programShaderStages.clear();
         this.boundBuffers.clear();
         this.textureBindings.clear();
         this.currentProgram = 0;

@@ -4,11 +4,24 @@
  */
 
 import type { CapturedShader, CapturedProgram, UniformInfo } from '../types';
+import {
+    extractSamplerUniformNames,
+    normalizeSamplerUniformName,
+    samplerUnitFromValue,
+} from './sampler-names';
+
+export { extractSamplerUniformNames, normalizeSamplerUniformName, samplerUnitFromValue };
 
 export class ShaderExtractor {
     private shaders = new Map<number, CapturedShader>();
     private programs = new Map<number, CapturedProgram>();
     private uniformValues = new Map<number, Map<string, unknown>>(); // progId → name → value
+
+    /* Sampler uniform → texture unit mapping, per program. Unit → sampler name
+     * tracks the *latest* binding for that unit (later uniform1i calls win). */
+    private samplerUnitsByProgram = new Map<number, Map<number, string>>();
+    /* Cached set of sampler uniform names declared by a linked program. */
+    private declaredSamplerCache = new Map<number, Set<string>>();
 
     /* ---- Shader source ---- */
 
@@ -23,9 +36,18 @@ export class ShaderExtractor {
     /* ---- Program linking ---- */
 
     captureLinkProgram(programId: number, vsId: number, fsId: number): void {
+        // A (re)link invalidates every prior uniform/location/sampler mapping
+        // for this program, even when the shader sources are unchanged.
+        this.samplerUnitsByProgram.delete(programId);
+        this.declaredSamplerCache.delete(programId);
+        this.uniformValues.delete(programId);
+
         const vs = this.shaders.get(vsId);
         const fs = this.shaders.get(fsId);
-        if (!vs || !fs) return;
+        if (!vs || !fs) {
+            this.programs.delete(programId);
+            return;
+        }
 
         this.programs.set(programId, {
             id: programId,
@@ -41,6 +63,12 @@ export class ShaderExtractor {
     private static readonly MAX_UNIFORMS_PER_PROGRAM = 256;
 
     captureUniform(programId: number, name: string, type: string, value: unknown): void {
+        // Sampler bindings matter even for programs whose sources arrive late,
+        // so record them before the uniform-table size guard.
+        if (type === 'uniform1i' || type === 'uniform1iv') {
+            this.recordSamplerUnit(programId, name, samplerUnitFromValue(value));
+        }
+
         const prog = this.programs.get(programId);
         if (!prog) return;
         if (prog.uniforms.size >= ShaderExtractor.MAX_UNIFORMS_PER_PROGRAM) return;
@@ -57,6 +85,57 @@ export class ShaderExtractor {
             this.uniformValues.set(programId, new Map());
         }
         this.uniformValues.get(programId)!.set(name, value);
+    }
+
+    /**
+     * Record that sampler uniform `name` (in program `programId`) reads from
+     * texture unit `unit`. Ignored when the name is not a sampler declared by
+     * the program, or when `unit` is null/invalid.
+     */
+    recordSamplerUnit(programId: number, name: string, unit: number | null): void {
+        if (unit === null) return;
+        const baseName = normalizeSamplerUniformName(name);
+
+        // Only accept names the linked program actually declares as samplers.
+        // This filters uniform1i calls that belong to a different program or
+        // to a non-sampler integer uniform that happens to share a unit value.
+        if (!this.getProgramSamplerNames(programId).has(baseName)) return;
+
+        let unitMap = this.samplerUnitsByProgram.get(programId);
+        if (!unitMap) {
+            unitMap = new Map<number, string>();
+            this.samplerUnitsByProgram.set(programId, unitMap);
+        }
+        unitMap.set(unit, baseName);
+    }
+
+    /** Sampler uniform names declared by a program's linked shader sources. */
+    getProgramSamplerNames(programId: number): Set<string> {
+        const cached = this.declaredSamplerCache.get(programId);
+        if (cached) return cached;
+
+        const prog = this.programs.get(programId);
+        if (!prog) return new Set();
+
+        const names = new Set<string>([
+            ...extractSamplerUniformNames(prog.vertexShader.source),
+            ...extractSamplerUniformNames(prog.fragmentShader.source),
+        ]);
+        this.declaredSamplerCache.set(programId, names);
+        return names;
+    }
+
+    /**
+     * Program's current sampler-unit table: texture unit → sampler uniform name.
+     * Always reflects the latest uniform1i binding and is invalidated on relink.
+     */
+    getSamplerUnitMap(programId: number): Map<number, string> {
+        return new Map(this.samplerUnitsByProgram.get(programId) ?? []);
+    }
+
+    /** Sampler uniform name bound to a texture unit, or '' when unknown. */
+    getSamplerNameForUnit(programId: number, unit: number): string {
+        return this.samplerUnitsByProgram.get(programId)?.get(unit) ?? '';
     }
 
     /* ---- Getters ---- */
@@ -95,6 +174,8 @@ export class ShaderExtractor {
         this.shaders.clear();
         this.programs.clear();
         this.uniformValues.clear();
+        this.samplerUnitsByProgram.clear();
+        this.declaredSamplerCache.clear();
     }
 
     /* ---- Analysis helpers ---- */
@@ -103,21 +184,11 @@ export class ShaderExtractor {
     private static readonly MAX_ANALYSIS_LENGTH = 100_000;
 
     /**
-     * Extract sampler2D uniform names from a fragment shader source.
+     * Extract sampler uniform names from a shader source.
      * These are the uniforms binding textures to materials.
      */
     extractSamplerUniforms(fragmentSource: string): string[] {
-        // Limit input length to prevent ReDoS
-        const src = fragmentSource.length > ShaderExtractor.MAX_ANALYSIS_LENGTH
-            ? fragmentSource.slice(0, ShaderExtractor.MAX_ANALYSIS_LENGTH)
-            : fragmentSource;
-        const regex = /uniform\s+sampler(?:2D|Cube|3D|2DArray)\s+(\w+)/g;
-        const samplers: string[] = [];
-        let match;
-        while ((match = regex.exec(src)) !== null) {
-            samplers.push(match[1]);
-        }
-        return samplers;
+        return extractSamplerUniformNames(fragmentSource);
     }
 
     /**

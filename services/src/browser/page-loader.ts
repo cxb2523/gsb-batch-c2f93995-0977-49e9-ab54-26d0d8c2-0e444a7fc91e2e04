@@ -526,6 +526,44 @@ export class PageLoader {
           }
         }
 
+        // Map a uniform (or struct-member) name to a PBR texture role.
+        function inferTextureRole(name) {
+          if (!name) return '';
+          const n = String(name).toLowerCase();
+          if (/emissi|emission|glow/.test(n)) return 'emissive';
+          if (/normal|bump|nrm/.test(n)) return 'normal';
+          if (/metallic|metalness|roughness|orm|\\bmr\\b|specular|gloss/.test(n)) return 'metallicRoughness';
+          if (/albedo|diffuse|base.?colou?r|color.?map|colour.?map|s_?color/.test(n)) return 'albedo';
+          return '';
+        }
+
+        // Collect sampler uniform names declared by a GLSL source.
+        function extractSamplerNames(src) {
+          const names = [];
+          if (typeof src !== 'string') return names;
+          const clean = src.replace(/\\/\\*[\\s\\S]*?\\*\\//g, ' ').replace(/\\/\\/[^\\n]*/g, ' ');
+          const re = /uniform\\s+(?:lowp\\s+|mediump\\s+|highp\\s+)?sampler[A-Za-z0-9_]*\\s+([A-Za-z_]\\w*(?:\\.\\w+)*)/g;
+          let m;
+          while ((m = re.exec(clean)) !== null) {
+            if (names.indexOf(m[1]) === -1) names.push(m[1]);
+          }
+          return names;
+        }
+
+        // Which texture unit a sampler uniform (or array element) is bound to.
+        // Returns -1 when the uniform is unbound or is not an integer unit.
+        function samplerUnitOf(progUniforms, uniformName) {
+          if (!progUniforms) return -1;
+          const base = String(uniformName).split('[')[0];
+          const names = Object.keys(progUniforms).filter(n => n === uniformName || n.split('[')[0] === base);
+          for (const n of names) {
+            const v = progUniforms[n];
+            const raw = Array.isArray(v) ? v[0] : v;
+            if (typeof raw === 'number' && raw >= 0 && Number.isFinite(raw)) return Math.floor(raw);
+          }
+          return -1;
+        }
+
         const originalGetContext = HTMLCanvasElement.prototype.getContext;
 
         HTMLCanvasElement.prototype.getContext = function(contextId, opts) {
@@ -657,16 +695,43 @@ export class PageLoader {
 
               /* Shader / program ops */
               if (name === 'createShader') return function(type) { const s = orig.call(target, type); if (s) { const id = getId('shader', s); idMaps.shaderType.set(id, type); } return s; };
-              if (name === 'shaderSource' && CONFIG.captureShaders) return function(s, src) { const id = getId('shader', s); const type = idMaps.shaderType.get(id) || 0; captured.shaders.set(id, { id, type, source: src }); return orig.call(target, s, src); };
+              if (name === 'shaderSource') return function(s, src) {
+                const id = getId('shader', s);
+                const type = idMaps.shaderType.get(id) || 0;
+                if (CONFIG.captureShaders) captured.shaders.set(id, { id, type, source: src });
+                // Always remember the source so sampler names can be validated
+                // against declarations even when shader capture is disabled.
+                idMaps.shaderSource = idMaps.shaderSource || new Map();
+                idMaps.shaderSource.set(id, src);
+                return orig.call(target, s, src);
+              };
               if (name === 'createProgram') return function() { const p = orig.call(target); if (p) getId('program', p); return p; };
               if (name === 'attachShader') return function(p, s) { const pid = getId('program', p); const sid = getId('shader', s); const type = idMaps.shaderType.get(sid) || 0; const ex = idMaps.programShaders.get(pid) || [0,0]; if (type === target.VERTEX_SHADER) ex[0] = sid; else ex[1] = sid; idMaps.programShaders.set(pid, ex); return orig.call(target, p, s); };
-              if (name === 'linkProgram') return function(p) { const pid = getId('program', p); const [vs, fs] = idMaps.programShaders.get(pid) || [0,0]; captured.programs.set(pid, { id: pid, vsId: vs, fsId: fs }); return orig.call(target, p); };
+              if (name === 'linkProgram') return function(p) {
+                const pid = getId('program', p);
+                const [vs, fs] = idMaps.programShaders.get(pid) || [0,0];
+                captured.programs.set(pid, { id: pid, vsId: vs, fsId: fs });
+                // Sampler names declared by this link, used to reject uniform1i
+                // calls that are not actually sampler bindings for this program.
+                const declared = extractSamplerNames(idMaps.shaderSource && idMaps.shaderSource.get(vs))
+                  .concat(extractSamplerNames(idMaps.shaderSource && idMaps.shaderSource.get(fs)));
+                idMaps.programSamplers = idMaps.programSamplers || new Map();
+                idMaps.programSamplers.set(pid, declared);
+                // Relink invalidates previously captured uniform names/values
+                // and sampler→unit bindings (locations may be reassigned).
+                for (const [loc, entry] of captured.uniformNameMap) {
+                  if (entry && entry.progId === pid) captured.uniformNameMap.delete(loc);
+                }
+                if (captured.uniformValues) captured.uniformValues.delete(pid);
+                if (idMaps.samplerUnits) idMaps.samplerUnits.delete(pid);
+                return orig.call(target, p);
+              };
               if (name === 'useProgram') return function(p) { captured.currentProgram = p ? getId('program', p) : 0; return orig.call(target, p); };
 
-              /* Uniform name tracking */
+              /* Uniform name tracking — remember which program each location came from */
               if (name === 'getUniformLocation') return function(p, uName) {
                 const loc = orig.call(target, p, uName);
-                if (loc) captured.uniformNameMap.set(loc, uName);
+                if (loc) captured.uniformNameMap.set(loc, { name: uName, progId: getId('program', p) });
                 return loc;
               };
 
@@ -675,11 +740,31 @@ export class PageLoader {
                 orig.apply(target, args);
                 const loc = args[0];
                 if (!loc) return;
-                const uName = captured.uniformNameMap.get(loc) || ('unknown_' + name);
+                const entry = captured.uniformNameMap.get(loc);
+                const uName = entry ? entry.name : ('unknown_' + name);
+                // Attribute the value to the program the location belongs to when
+                // known, so names never leak across programs.
+                const pid = (entry && entry.progId) || captured.currentProgram;
                 const val = args.length === 2 ? args[1] : Array.from(args.slice(1));
                 if (!captured.uniformValues) captured.uniformValues = new Map();
-                if (!captured.uniformValues.has(captured.currentProgram)) captured.uniformValues.set(captured.currentProgram, {});
-                captured.uniformValues.get(captured.currentProgram)[uName] = val;
+                if (!captured.uniformValues.has(pid)) captured.uniformValues.set(pid, {});
+                captured.uniformValues.get(pid)[uName] = val;
+
+                // uniform1i on a sampler pins that sampler to a texture unit.
+                // Last binding for a unit wins; names not declared by this
+                // program's linked sources are rejected.
+                if (entry && (name === 'uniform1i' || name === 'uniform1iv')) {
+                  const base = String(uName).split('[')[0];
+                  const declared = (idMaps.programSamplers && idMaps.programSamplers.get(pid)) || [];
+                  if (declared.indexOf(base) !== -1) {
+                    const rawUnit = Array.isArray(val) ? val[0] : val;
+                    if (typeof rawUnit === 'number' && rawUnit >= 0 && Number.isFinite(rawUnit)) {
+                      idMaps.samplerUnits = idMaps.samplerUnits || new Map();
+                      if (!idMaps.samplerUnits.has(pid)) idMaps.samplerUnits.set(pid, new Map());
+                      idMaps.samplerUnits.get(pid).set(Math.floor(rawUnit), base);
+                    }
+                  }
+                }
               };
 
               /* VAO ops - WebGL2 only */
@@ -717,23 +802,31 @@ export class PageLoader {
                 return function(...args) {
                   orig.apply(target, args);
                   if (captured.drawCalls.length >= CONFIG.maxDrawCalls) return;
-                  // Build texture bindings with sampler uniform names
+                  // Build texture bindings annotated with the sampler name bound
+                  // to each unit for the program active at draw time.
                   const bindings = [];
-                  const progUniforms = captured.uniformValues && captured.uniformValues.get(captured.currentProgram);
+                  const pid = captured.currentProgram;
+                  const progUniforms = captured.uniformValues && captured.uniformValues.get(pid);
+                  const samplerUnits = idMaps.samplerUnits && idMaps.samplerUnits.get(pid);
                   for (const [unit, targets] of captured.textureBindings) {
                     for (const [tgt, texId] of targets) {
                       if (texId > 0) {
-                        // Find sampler uniform bound to this texture unit
-                        let samplerName = '';
-                        if (progUniforms) {
-                          for (const [uName, uVal] of Object.entries(progUniforms)) {
-                            if (uVal === unit) { samplerName = uName; break; }
+                        // The program's live sampler table is authoritative;
+                        // fall back to scanning uniform values for legacy data.
+                        let samplerName = (samplerUnits && samplerUnits.get(unit)) || '';
+                        if (!samplerName && progUniforms) {
+                          for (const uName of Object.keys(progUniforms)) {
+                            if (inferTextureRole(uName) && samplerUnitOf(progUniforms, uName) === unit) {
+                              samplerName = uName;
+                              break;
+                            }
                           }
                         }
                         bindings.push({ unit, target: tgt, textureId: texId, samplerUniform: samplerName });
                       }
                     }
                   }
+                  bindings.sort((a, b) => a.unit - b.unit || a.target - b.target);
                   // Extract indexType from drawElements-style calls
                   let indexType = 0;
                   if (name === 'drawElements') indexType = args[2] || 0;
@@ -791,6 +884,21 @@ export class PageLoader {
     }
 
     /* ---- Server-side processing ---- */
+
+    /**
+     * Infer a PBR texture role from a sampler uniform (or texture) name.
+     * Mirrors inferSamplerTextureRole in @platform/webgl-ripper so the
+     * headless path and the package path agree on role assignment.
+     */
+    private static inferTextureRole(name: string | undefined): string {
+        if (!name) return '';
+        const n = name.toLowerCase();
+        if (/emissi|emission|glow/.test(n)) return 'emissive';
+        if (/normal|bump|nrm/.test(n)) return 'normal';
+        if (/metallic|metalness|roughness|orm|\bmr\b|mr.?map|specular|gloss/.test(n)) return 'metallicRoughness';
+        if (/albedo|diffuse|base.?colou?r|color.?map|colour.?map|\bcolor\b|s_?color/.test(n)) return 'albedo';
+        return '';
+    }
 
     private async processCapture(data: Record<string, unknown>): Promise<RipPageResult> {
         const stats = data.stats as Record<string, number>;
@@ -1037,12 +1145,15 @@ export class PageLoader {
             meshIdx++;
         }
 
-        // Build textures
+        // Build textures (indexed by captured texture id so bindings can
+        // reference their export slot without relying on insertion order)
         const textures: RipTexture[] = [];
+        const textureIdToIndex = new Map<number, number>();
         for (const tex of rawTextures) {
             const t = tex as { id: number; width: number; height: number; data: string | null; compressed: boolean };
             if (!t.data) continue;
             const texData = this.base64ToUint8(t.data);
+            textureIdToIndex.set(t.id, textures.length);
             textures.push({
                 name: `Texture_${t.id}`,
                 width: t.width,
@@ -1054,10 +1165,45 @@ export class PageLoader {
             });
         }
 
-        // Assign first texture as albedo on default material
-        if (textures.length > 0) {
-            materials[0].albedoTextureIndex = 0;
+        // Resolve on-screen texture bindings to PBR roles. Sampler names are
+        // authoritative; unit order is only a fallback for unnamed samplers,
+        // and a texture is never placed in two roles.
+        const resolveSceneRoles = (bindings: { unit: number; textureId: number; samplerUniform?: string }[]) => {
+            const roles: Record<string, number | null> = { albedo: null, normal: null, metallicRoughness: null, emissive: null };
+            const assigned = new Set<number>();
+            const unnamed: typeof bindings = [];
+            for (const b of bindings) {
+                const idx = textureIdToIndex.get(b.textureId);
+                if (idx === undefined || assigned.has(idx)) continue;
+                if (!b.samplerUniform) { unnamed.push(b); continue; }
+                const role = PageLoader.inferTextureRole(b.samplerUniform);
+                if (!role || roles[role] !== null) continue;
+                roles[role] = idx;
+                assigned.add(idx);
+            }
+            const slots = ['albedo', 'normal', 'metallicRoughness', 'emissive'];
+            for (const b of unnamed.slice().sort((x, y) => x.unit - y.unit || x.textureId - y.textureId)) {
+                const idx = textureIdToIndex.get(b.textureId);
+                if (idx === undefined || assigned.has(idx)) continue;
+                const slot = slots.find((s) => roles[s] === null);
+                if (!slot) break;
+                roles[slot] = idx;
+                assigned.add(idx);
+            }
+            return roles;
+        };
+
+        const allBindings: { unit: number; textureId: number; samplerUniform?: string }[] = [];
+        for (const dc of rawDrawCalls) {
+            const d = dc as { framebufferId: number | null; textureBindings?: { unit: number; textureId: number; samplerUniform?: string }[] };
+            if (d.framebufferId !== null) continue;
+            for (const b of d.textureBindings ?? []) allBindings.push(b);
         }
+        const sceneRoles = resolveSceneRoles(allBindings);
+        materials[0].albedoTextureIndex = sceneRoles.albedo;
+        materials[0].normalTextureIndex = sceneRoles.normal;
+        materials[0].metallicRoughnessTextureIndex = sceneRoles.metallicRoughness;
+        materials[0].emissiveTextureIndex = sceneRoles.emissive;
 
         // Build nodes (one per mesh)
         const nodes: RipNode[] = meshes.map((_, i) => ({
@@ -1367,6 +1513,20 @@ export class PageLoader {
 
         // Embed captured textures into the GLB as images
         if (textures.length > 0) {
+            // Resolve texture roles (sampler name first, unit order as fallback)
+            // so the GLB material actually carries normal / ORM / emissive maps.
+            const gltfTextureIndex = new Map<number, number>(); // captured id → glTF texture index
+            const roleIndex = new Map<string, number>();        // role → glTF texture index
+            const roleSlots: Record<string, number | null> = { albedo: null, normal: null, metallicRoughness: null, emissive: null };
+            const assignedIdx = new Set<number>();
+            const onScreenBindings: { unit: number; textureId: number; samplerUniform?: string }[] = [];
+            for (const dc of drawCalls) {
+                const d = dc as { framebufferId: number | null; textureBindings?: { unit: number; textureId: number; samplerUniform?: string }[] };
+                if (d.framebufferId !== null) continue;
+                for (const b of d.textureBindings ?? []) onScreenBindings.push(b);
+            }
+
+
             const gltfTextures: unknown[] = [];
             const gltfImages: unknown[] = [];
             const gltfSamplers: unknown[] = [{
@@ -1393,7 +1553,31 @@ export class PageLoader {
 
                 const imgIndex = gltfImages.length;
                 gltfImages.push({ bufferView: bvIndex, mimeType: 'image/png' });
+                gltfTextureIndex.set(t.id, gltfTextures.length);
                 gltfTextures.push({ source: imgIndex, sampler: 0 });
+            }
+
+            // Pass 1 — assign roles by sampler name.
+            const unnamedBindings: typeof onScreenBindings = [];
+            for (const b of onScreenBindings) {
+                const texIdx = gltfTextureIndex.get(b.textureId);
+                if (texIdx === undefined || assignedIdx.has(texIdx)) continue;
+                if (!b.samplerUniform) { unnamedBindings.push(b); continue; }
+                const role = PageLoader.inferTextureRole(b.samplerUniform);
+                if (!role || roleSlots[role] !== null) continue;
+                roleSlots[role] = texIdx;
+                assignedIdx.add(texIdx);
+                roleIndex.set(role, texIdx);
+            }
+            // Pass 2 — unit-order fallback for unnamed samplers only.
+            for (const b of unnamedBindings.slice().sort((a, b) => a.unit - b.unit || a.textureId - b.textureId)) {
+                const texIdx = gltfTextureIndex.get(b.textureId);
+                if (texIdx === undefined || assignedIdx.has(texIdx)) continue;
+                const slot = ['albedo', 'normal', 'metallicRoughness', 'emissive'].find((s) => roleSlots[s] === null);
+                if (!slot) break;
+                roleSlots[slot] = texIdx;
+                assignedIdx.add(texIdx);
+                roleIndex.set(slot, texIdx);
             }
 
             if (gltfImages.length > 0) {
@@ -1401,11 +1585,14 @@ export class PageLoader {
                 (gltf as Record<string, unknown>).images = gltfImages;
                 (gltf as Record<string, unknown>).samplers = gltfSamplers;
 
-                // Assign first texture as baseColorTexture on the default material
                 const mats = gltf.materials as Record<string, unknown>[];
                 if (mats[0]) {
-                    const pbr = (mats[0] as Record<string, unknown>).pbrMetallicRoughness as Record<string, unknown>;
-                    pbr.baseColorTexture = { index: 0 };
+                    const mat = mats[0] as Record<string, unknown>;
+                    const pbr = mat.pbrMetallicRoughness as Record<string, unknown>;
+                    if (roleIndex.has('albedo')) pbr.baseColorTexture = { index: roleIndex.get('albedo') };
+                    if (roleIndex.has('metallicRoughness')) pbr.metallicRoughnessTexture = { index: roleIndex.get('metallicRoughness') };
+                    if (roleIndex.has('normal')) mat.normalTexture = { index: roleIndex.get('normal') };
+                    if (roleIndex.has('emissive')) mat.emissiveTexture = { index: roleIndex.get('emissive') };
                 }
             }
         }

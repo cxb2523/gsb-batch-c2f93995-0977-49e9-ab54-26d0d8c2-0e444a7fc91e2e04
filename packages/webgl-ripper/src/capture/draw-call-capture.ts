@@ -58,7 +58,9 @@ export class DrawCallCapture {
             instanceCount,
             programId: this.hook.currentProgram,
             vaoId: this.hook.currentVao,
-            textureBindings: this.hook.getActiveTextureBindings(),
+            // Bindings are annotated with the sampler name each unit is bound
+            // to *for the program active at draw time*.
+            textureBindings: this.hook.getActiveTextureBindings(this.hook.currentProgram),
             uniformSnapshot: {},
             framebufferId: this.hook.currentFramebuffer,
             viewport: [viewport[0], viewport[1], viewport[2], viewport[3]],

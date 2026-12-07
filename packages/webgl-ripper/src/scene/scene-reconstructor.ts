@@ -21,6 +21,7 @@ import type {
 import type { BufferExtractor } from '../capture/buffer-extractor';
 import type { TextureExtractor } from '../capture/texture-extractor';
 import type { ShaderExtractor } from '../capture/shader-extractor';
+import { inferSamplerTextureRole, type SamplerTextureRole } from '../capture/sampler-names';
 
 export class SceneReconstructor {
     constructor(
@@ -66,7 +67,7 @@ export class SceneReconstructor {
             const analysis = this.shaderExtractor.analyzeMaterialFromShader(programId);
 
             // Extract texture bindings for this material
-            const matTextures = this.resolveTextureBindings(calls, textureIdMap, textures);
+            const matTextures = this.resolveTextureBindings(calls, textureIdMap, textures, programId);
 
             // Infer alpha mode from draw call state and shader
             const hasBlend = calls.some((dc) => dc.blend);
@@ -357,94 +358,141 @@ export class SceneReconstructor {
     /* ---- Texture resolution ---- */
 
     /**
-     * Resolve texture roles using sampler uniform names from the shader,
-     * falling back to texture-unit order if names are unavailable.
+     * Resolve PBR texture roles for a material.
+     *
+     * Pass 1 (authoritative): match textures by sampler uniform name. The
+     * newest binding for each texture unit wins (units are collected
+     * newest-draw-first), so a unit rebound between draws follows the latest
+     * sampler. Bindings captured without a name fall back to the program's
+     * current sampler→unit table. A texture may occupy at most one role.
+     *
+     * Pass 2 (fallback): textures whose sampler name could not be resolved to
+     * a role fill the remaining slots by ascending unit order. Textures
+     * already placed by pass 1 are never reassigned; a recognised map whose
+     * role is already taken stays out of the pool instead of being demoted.
      */
     private resolveTextureBindings(
         calls: CapturedDrawCall[],
         textureIdMap: Map<number, number>,
         textures: RipTexture[],
+        programId: number,
     ): {
         albedo: number | null;
         normal: number | null;
         metallicRoughness: number | null;
         emissive: number | null;
     } {
-        const result = { albedo: null as number | null, normal: null as number | null, metallicRoughness: null as number | null, emissive: null as number | null };
+        interface SlotBinding { unit: number; texId: number; samplerName: string; order: number; }
 
-        // Collect unique texture bindings with their sampler names
-        const bindingInfo: { texId: number; samplerName: string; unit: number }[] = [];
-        const seenTexIds = new Set<number>();
+        const seenSlots = new Set<string>();
+        const slotBindings: SlotBinding[] = [];
+        let order = 0;
 
-        for (const dc of calls) {
+        // Newest draw call first, so its unit→texture binding wins when a
+        // unit was rebound between draws of the same program.
+        for (let i = calls.length - 1; i >= 0; i--) {
+            const dc = calls[i];
             for (const binding of dc.textureBindings) {
-                if (seenTexIds.has(binding.textureId)) continue;
-                seenTexIds.add(binding.textureId);
-                bindingInfo.push({
-                    texId: binding.textureId,
-                    samplerName: binding.samplerUniform ?? '',
-                    unit: binding.unit,
-                });
+                const texId = binding.textureId;
+                if (!Number.isFinite(texId) || texId <= 0) continue;
+                const key = `${binding.unit}:${binding.target}`;
+                if (seenSlots.has(key)) continue;
+                seenSlots.add(key);
+
+                // The draw-time binding is what the material actually rendered
+                // with, so prefer it when present. The program's live table is
+                // the fallback for captures that carried no sampler name.
+                let samplerName = binding.samplerUniform ?? '';
+                // A texture unit may have been rebound after this draw; the live
+                // table only overrides an empty draw-time name.
+                if (!samplerName) {
+                    samplerName = this.shaderExtractor.getSamplerNameForUnit(programId, binding.unit);
+                }
+                slotBindings.push({ unit: binding.unit, texId, samplerName, order: order++ });
             }
         }
 
-        // Add each unique texture to the export list and resolve roles
-        for (const info of bindingInfo) {
-            const captured = this.textureExtractor.getTexture(info.texId);
-            if (!captured) continue;
-
-            let exportIndex = textureIdMap.get(info.texId);
-            if (exportIndex === undefined) {
-                exportIndex = textures.length;
-                textureIdMap.set(info.texId, exportIndex);
-                textures.push({
-                    name: `Texture_${exportIndex}`,
-                    width: captured.width,
-                    height: captured.height,
-                    data: captured.data ?? new ArrayBuffer(0),
-                    format: captured.format,
-                    compressed: captured.compressed,
-                    mimeType: captured.compressed ? 'application/octet-stream' : 'image/png',
-                });
-            }
-
-            // Try to assign role from sampler uniform name
-            const role = this.inferTextureRole(info.samplerName, captured.label ?? '');
-            if (role === 'albedo' && result.albedo === null) result.albedo = exportIndex;
-            else if (role === 'normal' && result.normal === null) result.normal = exportIndex;
-            else if (role === 'metallicRoughness' && result.metallicRoughness === null) result.metallicRoughness = exportIndex;
-            else if (role === 'emissive' && result.emissive === null) result.emissive = exportIndex;
+        // Register only textures that actually carry pixel data: a sampler
+        // may point at a never-uploaded or CORS-blocked texture, and those
+        // must not occupy (or be exported into) a material role. Slots are
+        // registered in ascending unit order so export indices are stable
+        // regardless of draw-call iteration order.
+        for (const slotBinding of slotBindings.slice().sort((a, b) => a.unit - b.unit)) {
+            if (textureIdMap.has(slotBinding.texId)) continue;
+            const captured = this.textureExtractor.getTexture(slotBinding.texId);
+            if (!captured || !captured.data) continue;
+            const exportIndex = textures.length;
+            textureIdMap.set(slotBinding.texId, exportIndex);
+            textures.push({
+                name: `Texture_${exportIndex}`,
+                width: captured.width,
+                height: captured.height,
+                data: captured.data,
+                format: captured.format,
+                compressed: captured.compressed,
+                mimeType: captured.compressed ? 'application/octet-stream' : 'image/png',
+            });
         }
 
-        // Fallback: assign unresolved textures by slot order
-        let fallbackSlot = 0;
-        for (const info of bindingInfo) {
-            const exportIndex = textureIdMap.get(info.texId);
+        const result: Record<SamplerTextureRole, number | null> = {
+            albedo: null,
+            normal: null,
+            metallicRoughness: null,
+            emissive: null,
+            unknown: null,
+        };
+        const assigned = new Set<number>();
+
+        // Pass 1 — sampler-name matching. A texture that resolves to a role
+        // is claimed; a texture whose name cannot be resolved to a role joins
+        // the fallback pool. A texture whose name *did* resolve but whose
+        // role is already taken keeps that texture out of the pool, so two
+        // units sampling the same map never fill two roles and a recognised
+        // map is never demoted to a position-based role.
+        const unmatched: SlotBinding[] = [];
+        for (const slotBinding of slotBindings) {
+            const exportIndex = textureIdMap.get(slotBinding.texId);
             if (exportIndex === undefined) continue;
-            if (fallbackSlot === 0 && result.albedo === null) { result.albedo = exportIndex; fallbackSlot++; }
-            else if (fallbackSlot === 1 && result.normal === null) { result.normal = exportIndex; fallbackSlot++; }
-            else if (fallbackSlot === 2 && result.metallicRoughness === null) { result.metallicRoughness = exportIndex; fallbackSlot++; }
-            else if (fallbackSlot === 3 && result.emissive === null) { result.emissive = exportIndex; fallbackSlot++; }
+            if (assigned.has(exportIndex)) continue;
+
+            if (!slotBinding.samplerName) {
+                unmatched.push(slotBinding);
+                continue;
+            }
+            const label = this.textureExtractor.getTexture(slotBinding.texId)?.label ?? '';
+            const role = inferSamplerTextureRole(slotBinding.samplerName, label);
+            if (role === 'unknown') {
+                unmatched.push(slotBinding);
+                continue;
+            }
+            if (result[role] !== null) continue;
+
+            result[role] = exportIndex;
+            assigned.add(exportIndex);
         }
 
-        return result;
+        // Pass 2 — order fallback for textures whose sampler name could not be
+        // resolved to a role. Remaining textures fill remaining slots by
+        // ascending unit; anything already placed in pass 1 is never reassigned.
+        const slots: SamplerTextureRole[] = ['albedo', 'normal', 'metallicRoughness', 'emissive'];
+        unmatched.sort((a, b) => a.unit - b.unit || a.order - b.order);
+        for (const slotBinding of unmatched) {
+            const exportIndex = textureIdMap.get(slotBinding.texId);
+            if (exportIndex === undefined || assigned.has(exportIndex)) continue;
+            const slot = slots.find((role) => result[role] === null);
+            if (!slot) break;
+            result[slot] = exportIndex;
+            assigned.add(exportIndex);
+        }
+
+        return {
+            albedo: result.albedo,
+            normal: result.normal,
+            metallicRoughness: result.metallicRoughness,
+            emissive: result.emissive,
+        };
     }
 
-    /** Infer a PBR texture role from uniform name or texture label. */
-    private inferTextureRole(uniformName: string, label: string): 'albedo' | 'normal' | 'metallicRoughness' | 'emissive' | 'unknown' {
-        const name = (uniformName + ' ' + label).toLowerCase();
-
-        // Albedo / diffuse / base color
-        if (/albedo|diffuse|base.?color|color.?map|s_?color/.test(name)) return 'albedo';
-        // Normal map
-        if (/normal|bump|nrm/.test(name)) return 'normal';
-        // Metallic-roughness / ORM / specular
-        if (/metallic|roughness|orm|specular|glossiness|mr.?map/.test(name)) return 'metallicRoughness';
-        // Emissive
-        if (/emissive|emission|glow/.test(name)) return 'emissive';
-
-        return 'unknown';
-    }
 
 
 }

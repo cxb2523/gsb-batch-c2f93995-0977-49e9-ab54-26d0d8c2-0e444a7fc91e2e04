@@ -40,6 +40,13 @@ export { DrawCallCapture } from './capture/draw-call-capture';
 export { BufferExtractor } from './capture/buffer-extractor';
 export { TextureExtractor } from './capture/texture-extractor';
 export { ShaderExtractor } from './capture/shader-extractor';
+export {
+    extractSamplerUniformNames,
+    normalizeSamplerUniformName,
+    samplerUnitFromValue,
+    inferSamplerTextureRole,
+} from './capture/sampler-names';
+export type { SamplerTextureRole } from './capture/sampler-names';
 
 // Scene
 export { SceneReconstructor } from './scene/scene-reconstructor';
