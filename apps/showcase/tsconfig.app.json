@@ -1,0 +1,27 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "baseUrl": "../..",
+    "outDir": "../../dist/out-tsc",
+    "types": [],
+    "paths": {
+      "@grandgular/rive-angular-canvas": [
+        "libs/rive-angular-canvas/src/index.ts"
+      ],
+      "@grandgular/rive-angular-core": [
+        "libs/rive-angular-core/src/index.ts"
+      ],
+      "@grandgular/rive-angular-webgl2": [
+        "libs/rive-angular-webgl2/src/index.ts"
+      ]
+    }
+  },
+  "include": ["src/**/*.ts"],
+  "exclude": [
+    "src/**/*.spec.ts",
+    "src/**/*.test.ts",
+    "jest.config.ts",
+    "jest.config.cts",
+    "src/test-setup.ts"
+  ]
+}
