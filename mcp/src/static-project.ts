@@ -215,15 +215,44 @@ function maskResourceComments(content: string): string {
   return masked.join("");
 }
 
-function collectResourceReferences(file: TextFile, references: Set<string>): void {
+/**
+ * Canonical identity for a project resource path used by the reachability graph.
+ * Godot resource paths are compared case-insensitively and with forward slashes so
+ * the same reference resolves to the same node on every platform. This mirrors the
+ * file-path normalization already used for finding identity and fingerprints.
+ */
+function resourceIdentity(value: string): string {
+  const trimmed = value.trim().replace(/\\/g, "/");
+  return (trimmed.startsWith("res://") ? trimmed : `res://${trimmed.replace(/^res:\/\//i, "")}`).toLowerCase();
+}
+
+function collectResourceReferences(file: TextFile, references: Set<string>, sourceIdentity?: string): void {
   const extension = extname(file.path).toLowerCase();
   if (!RESOURCE_REFERENCE_EXTENSIONS.has(extension)) return;
   const source = extension === ".gd"
     ? maskGdscriptNonCode(file.content).callsSource
     : maskResourceComments(file.content);
   for (const match of source.matchAll(/res:\/\/[^"'\s)\]}]+/g)) {
-    references.add(match[0]);
+    const identity = resourceIdentity(match[0]);
+    // A resource literal inside the resource itself is not proof that another
+    // file uses it, so self-references never count as usage evidence.
+    if (sourceIdentity && identity === sourceIdentity) continue;
+    references.add(identity);
   }
+}
+
+/**
+ * Extract a literal project path from the first argument of a `load`/`preload`/
+ * `ResourceLoader.load` call. Additional arguments (for example
+ * `ResourceLoader.load(path, "", ResourceLoader.CACHE_MODE_REUSE)`) are allowed, and
+ * an optional `as Type` cast after the literal is tolerated.
+ */
+function firstLiteralResourceArgument(argument: string): string | null {
+  const literal = argument.match(/^\s*["'](res:\/\/[^"']+)["']\s*(.*)$/s);
+  if (!literal?.[1]) return null;
+  const rest = (literal[2] ?? "").trim();
+  if (rest === "" || /^(?:as\s+[\w.]+)?\s*$/.test(rest) || rest.startsWith(",")) return literal[1];
+  return null;
 }
 
 function coversGodotDirectory(pattern: string): boolean {
@@ -358,7 +387,7 @@ async function inspectGdscript(
   findings: StaticFinding[],
   resourceGraph: Map<string, Set<string>>,
 ): Promise<void> {
-  const sourceResource = `res://${file.relativePath}`;
+  const sourceResource = resourceIdentity(`res://${file.relativePath}`);
   const targets = resourceGraph.get(sourceResource) ?? new Set<string>();
   resourceGraph.set(sourceResource, targets);
   const { callsSource, codeMask } = maskGdscriptNonCode(file.content);
@@ -380,8 +409,8 @@ async function inspectGdscript(
       continue;
     }
     const argument = callsSource.slice(openIndex + 1, closeIndex).trim();
-    const literal = argument.match(/^["'](res:\/\/[^"']+)["'](?:\s*(?:as\s+[\w.]+)?)?$/);
-    if (!literal?.[1]) {
+    const literalPath = firstLiteralResourceArgument(argument);
+    if (!literalPath) {
       findings.push({
         ruleId: "resource.dynamic",
         status: "warn",
@@ -393,22 +422,22 @@ async function inspectGdscript(
       });
       continue;
     }
-    targets.add(literal[1]);
+    targets.add(resourceIdentity(literalPath));
     await checkReference(
       findings,
       root,
       file,
       lineAt(callsSource, match.index ?? 0),
-      literal[1],
+      literalPath,
       "resource.load",
       "Resource load",
     );
   }
 
-  for (const match of callsSource.matchAll(/@export_file(?:_var)?\s*\(\s*(["'])(res:\/\/[^"']+)\1\s*\)/g)) {
+  for (const match of callsSource.matchAll(/@export_file(?:_var)?\s*\(\s*(["'])(res:\/\/[^"']+)\1/g)) {
     const reference = match[2];
     if (!reference || match.index === undefined) continue;
-    targets.add(reference);
+    targets.add(resourceIdentity(reference));
     await checkReference(
       findings,
       root,
@@ -429,7 +458,7 @@ async function inspectTscn(
   ruleId = "scene.ext_resource",
   label = "ExtResource",
 ): Promise<void> {
-  const sourceResource = `res://${file.relativePath}`;
+  const sourceResource = resourceIdentity(`res://${file.relativePath}`);
   const targets = resourceGraph.get(sourceResource) ?? new Set<string>();
   resourceGraph.set(sourceResource, targets);
   const lines = file.content.split(/\r?\n/);
@@ -449,7 +478,7 @@ async function inspectTscn(
       });
       continue;
     }
-    targets.add(pathMatch[1]);
+    targets.add(resourceIdentity(pathMatch[1]));
     await checkReference(
       findings,
       root,
@@ -540,6 +569,29 @@ function findingSortKey(finding: StaticFinding): number {
   return { fail: 0, warn: 1, info: 2, pass: 3 }[finding.status];
 }
 
+/**
+ * The fog/renderer compatibility finding is the audit conclusion this tool is
+ * asked to make stable across pagination. It is surfaced ahead of generic
+ * findings (while generic findings remain severity-first among themselves) so a
+ * single full scan and any paged sweep report exactly the same fog conclusions
+ * even when the character budget would otherwise drop them.
+ */
+function isRendererConclusion(finding: StaticFinding): boolean {
+  return finding.ruleId === "renderer.shader_fog";
+}
+
+function compareFindings(left: StaticFinding, right: StaticFinding): number {
+  const leftConclusion = isRendererConclusion(left) ? 0 : 1;
+  const rightConclusion = isRendererConclusion(right) ? 0 : 1;
+  return leftConclusion - rightConclusion ||
+    findingSortKey(left) - findingSortKey(right) ||
+    compareText(normalizedFindingFile(left.file ?? ""), normalizedFindingFile(right.file ?? "")) ||
+    (left.line ?? 0) - (right.line ?? 0) ||
+    compareText(left.ruleId, right.ruleId) ||
+    compareText(left.evidence ?? "", right.evidence ?? "") ||
+    compareText(left.message, right.message);
+}
+
 function normalizedFindingFile(file: string): string {
   return file.replace(/\\/g, "/").replace(/^\.\//, "").toLowerCase();
 }
@@ -568,43 +620,46 @@ function finalizeOutput(
 ): StaticAuditOutput {
   const filtered = output.findings
     .filter((finding) => matchesFilters(finding, options))
-    .sort((left, right) =>
-      findingSortKey(left) - findingSortKey(right) ||
-      compareText(normalizedFindingFile(left.file ?? ""), normalizedFindingFile(right.file ?? "")) ||
-      (left.line ?? 0) - (right.line ?? 0) ||
-      compareText(left.ruleId, right.ruleId) ||
-      compareText(left.evidence ?? "", right.evidence ?? "") ||
-      compareText(left.message, right.message),
-    );
+    .sort(compareFindings);
   const offset = Math.max(0, Math.floor(options.offset ?? 0));
   const limit = Math.min(MAX_FINDINGS, Math.max(1, Math.floor(options.limit ?? MAX_FINDINGS)));
-  const pageCandidates = filtered.slice(offset, offset + limit);
+  // Page boundaries depend only on the deterministic filtered ordering and the
+  // requested offset/limit. The character budget shapes a page's content but must
+  // never silently drop findings from the overall sequence: when the budget is
+  // exhausted mid-window, the remaining candidates are deferred to the next page.
+  // Only a finding that cannot fit in a page by itself (larger than the whole
+  // character budget) is skipped permanently, and the continuation offset still
+  // advances past it so pagination cannot loop.
+  const windowEnd = Math.min(filtered.length, offset + limit);
   const page: StaticFinding[] = [];
-  const skippedOversized: StaticFinding[] = [];
+  const returnedIndexes = new Set<number>();
   let findingChars = 0;
-  let consumed = 0;
   let characterLimitReached = false;
-  for (const finding of pageCandidates) {
+  let nextIndex = offset;
+  for (let findingIndex = offset; findingIndex < windowEnd; findingIndex += 1) {
+    const finding = filtered[findingIndex] as StaticFinding;
     const size = serializedFindingSize(finding) + (page.length > 0 ? 1 : 0);
     if (size + 2 > MAX_FINDING_CHARS) {
-      skippedOversized.push(finding);
-      consumed += 1;
+      // Cannot ever be rendered within the character budget: skip it permanently.
       characterLimitReached = true;
+      nextIndex = findingIndex + 1;
       continue;
     }
-    if (page.length >= limit || findingChars + size + 2 > MAX_FINDING_CHARS) {
+    if (findingChars + size + 2 > MAX_FINDING_CHARS) {
+      // Fits on a page by itself, but not on this one: defer to the next page.
       characterLimitReached = true;
       break;
     }
     page.push(finding);
+    returnedIndexes.add(findingIndex);
     findingChars += size;
-    consumed += 1;
+    nextIndex = findingIndex + 1;
   }
-
-  const omitted = [
-    ...filtered.filter((_, findingIndex) => findingIndex < offset || findingIndex >= offset + consumed),
-    ...skippedOversized,
-  ];
+  if (page.length >= limit && filtered.length > windowEnd) {
+    // The page cap itself (not the character budget) withheld later findings.
+    characterLimitReached = true;
+  }
+  const omitted = filtered.filter((_, findingIndex) => !returnedIndexes.has(findingIndex));
   const filterIdentity = {
     status: options.status ?? null,
     ruleId: options.ruleId ?? null,
@@ -621,8 +676,7 @@ function finalizeOutput(
   output.pageSummary = countFindings(page);
   output.totalFindings = filtered.length;
   output.returnedFindingCount = page.length;
-  const nextOffset = offset + consumed;
-  if (nextOffset < filtered.length) output.nextOffset = nextOffset;
+  if (nextIndex < filtered.length) output.nextOffset = nextIndex;
   output.resultFingerprint = sha256(JSON.stringify({
     files: fileIdentity,
     filter: filterIdentity,
@@ -901,7 +955,7 @@ export async function inspectProjectStatic(
       }
       const file = await readProjectFile(displayPath(safeRoot, path), false);
       if (!file) continue;
-      collectResourceReferences(file, referencedResources);
+      collectResourceReferences(file, referencedResources, resourceIdentity(`res://${file.relativePath}`));
       const extension = extname(file.path).toLowerCase();
       if (extension === ".gd") {
         await inspectGdscript(safeRoot, file, findings, resourceGraph);
@@ -944,8 +998,8 @@ export async function inspectProjectStatic(
 
     const reachableResources = new Set<string>();
     const pendingResources: string[] = [];
-    if (mainScene?.value) pendingResources.push(mainScene.value);
-    for (const autoload of autoloads) pendingResources.push(autoload.value.replace(/^\*/, ""));
+    if (mainScene?.value) pendingResources.push(resourceIdentity(mainScene.value));
+    for (const autoload of autoloads) pendingResources.push(resourceIdentity(autoload.value.replace(/^\*/, "")));
     while (pendingResources.length > 0) {
       const current = pendingResources.pop();
       if (!current || reachableResources.has(current)) continue;
@@ -953,8 +1007,15 @@ export async function inspectProjectStatic(
       for (const target of resourceGraph.get(current) ?? []) pendingResources.push(target);
     }
 
+    const normalizedRenderer = renderer?.trim().toLowerCase() ?? "";    const recognizedRenderer = normalizedRenderer === "forward_plus"
+      ? "forward_plus"
+      : normalizedRenderer === "mobile" || normalizedRenderer === "gl_compatibility"
+        ? normalizedRenderer
+        : null;
+    // A shader's own source must never be treated as proof that it is used: only
+    // references discovered in other scanned files (via the resource graph) count.
     for (const fogShader of fogShaders) {
-      const shaderResource = `res://${fogShader.file.relativePath}`;
+      const shaderResource = resourceIdentity(`res://${fogShader.file.relativePath}`);
       const referenced = referencedResources.has(shaderResource);
       const reachable = reachableResources.has(shaderResource);
       const finding: StaticFinding = {
@@ -964,22 +1025,26 @@ export async function inspectProjectStatic(
         file: fogShader.file.relativePath,
         line: fogShader.line,
         message: "Fog shader found, but no static resource reference proves it is used; renderer compatibility was not enforced.",
-        evidence: `rendering_method=${renderer ?? "unknown"}`,
+        evidence: `rendering_method=${normalizedRenderer || "unknown"}`,
       };
-      if (referenced && !reachable) {
-        finding.status = "warn";
-        finding.message = "Fog shader is referenced, but reachability from the main scene or autoloads was not proven; renderer compatibility was not enforced.";
-      } else if (reachable && renderer === "forward_plus") {
+      if (!reachable && !referenced) {
+        findings.push(finding);
+        continue;
+      }
+      if (reachable && recognizedRenderer === "forward_plus") {
         finding.status = "pass";
         finding.confidence = "documented";
         finding.message = "Reachable custom fog shader is compatible with the Forward+ renderer.";
-      } else if (reachable && (renderer === "mobile" || renderer === "gl_compatibility")) {
+      } else if (reachable && (recognizedRenderer === "mobile" || recognizedRenderer === "gl_compatibility")) {
         finding.status = "fail";
         finding.confidence = "documented";
-        finding.message = `shader_type fog requires Forward+, but the project renderer is ${renderer}.`;
+        finding.message = `shader_type fog requires Forward+, but the project renderer is ${recognizedRenderer}.`;
       } else if (reachable) {
         finding.status = "warn";
         finding.message = "Fog shader is reachable, but renderer/rendering_method is missing or unrecognized; Forward+ compatibility cannot be verified.";
+      } else {
+        finding.status = "warn";
+        finding.message = "Fog shader is referenced, but reachability from the main scene or autoloads was not proven; renderer compatibility was not enforced.";
       }
       findings.push(finding);
     }
